@@ -2302,18 +2302,33 @@ def _valid_client_ip(value: str) -> str:
 
 
 def _get_client_ip() -> str:
-    """Client IP for limits and logs.
+    """Visitor IP for limits and logs.
 
-    Public traffic to Render arrives through Cloudflare, which sets
-    CF-Connecting-IP and does not accept a client-supplied copy of that header.
-    X-Forwarded-For is ignored: the caller controls the left side of that list,
-    and the right side is a proxy hop, not the visitor.
-    When the header is absent (local dev, tests), the socket address is used.
+    Render's public traffic goes through Cloudflare, which sets CF-Connecting-IP
+    to the visitor and rejects a copy the visitor supplied. That header is used
+    when it is present, so a forged X-Forwarded-For list cannot pick the bucket.
+
+    When it is absent, the first address in X-Forwarded-For is used. Render
+    documents that it sets that first value to the real client
+    (https://feedback.render.com/features/p/send-the-correct-x-forwarded-for).
+    The last value is a proxy hop and is often shared by every visitor, so it
+    is never used as a per-visitor key.
+
+    A direct connection (local dev, tests with no proxy headers) uses the
+    socket address.
     """
-    cf = _valid_client_ip(request.headers.get("CF-Connecting-IP", ""))
-    if cf:
-        return cf
-    return _valid_client_ip(request.remote_addr or "") or (request.remote_addr or "").strip()
+    try:
+        cf = _valid_client_ip(request.headers.get("CF-Connecting-IP", ""))
+        if cf:
+            return cf
+        forwarded = request.headers.get("X-Forwarded-For", "") or ""
+        for part in forwarded.split(","):
+            ip = _valid_client_ip(part)
+            if ip:
+                return ip
+        return _valid_client_ip(request.remote_addr or "") or (request.remote_addr or "").strip()
+    except RuntimeError:
+        return ""
 
 # In-memory store of sign-in failures. Persisted so a restart doesn't wipe them.
 # Account records grow a short delay. They do not lock the account.
@@ -11713,7 +11728,7 @@ def api_visuals_save():
     try:
         import time as _time
         entry = {
-            "id": str(int(_time.time() * 1000)),
+            "id": f"{int(_time.time() * 1000)}-{uuid.uuid4().hex[:8]}",
             "prompt": prompt[:120],
             "html": html,
             "teammate": teammate,

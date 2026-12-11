@@ -38,18 +38,21 @@ def _drop_user(name):
     app_module._invalidate_users_cache()
 
 
-def _login(client, name, password, next_url=None, ip=None, headers=None, field_next=False):
+def _login(client, name, password, next_url=None, ip=None, headers=None, field_next=False, cf=None):
     data = {"username": name, "password": password}
     if field_next and next_url is not None:
         data["next"] = next_url
     path = "/login"
     if next_url is not None and not field_next:
         path = "/login?next=" + next_url
+    hdrs = dict(headers or {})
+    if cf:
+        hdrs["CF-Connecting-IP"] = cf
     kwargs = {}
     if ip:
         kwargs["environ_overrides"] = {"REMOTE_ADDR": ip}
-    if headers:
-        kwargs["headers"] = headers
+    if hdrs:
+        kwargs["headers"] = hdrs
     return client.post(path, data=data, **kwargs)
 
 
@@ -111,16 +114,26 @@ def test_login_valid_next_is_followed(client):
 
 # ── B) lockout / IP limit ─────────────────────────────────────────────────────
 
-def test_client_ip_uses_cloudflare_header_not_forwarded_for():
+def test_client_ip_prefers_cloudflare_then_render_first_forwarded():
+    """CF-Connecting-IP wins. Without it, the first X-Forwarded-For address is
+    the visitor Render documents, not the last proxy address."""
     with app_module.app.test_request_context(
         "/login",
-        headers={"X-Forwarded-For": "1.2.3.4, 5.6.7.8", "CF-Connecting-IP": "203.0.113.50"},
+        headers={
+            "X-Forwarded-For": "198.51.100.9, 203.0.113.50, 10.0.0.2",
+            "CF-Connecting-IP": "203.0.113.50",
+        },
         environ_base={"REMOTE_ADDR": "10.0.0.8"},
     ):
         assert app_module._get_client_ip() == "203.0.113.50"
     with app_module.app.test_request_context(
         "/login",
-        headers={"X-Forwarded-For": "1.2.3.4"},
+        headers={"X-Forwarded-For": "203.0.113.9, 10.0.0.2"},
+        environ_base={"REMOTE_ADDR": "10.0.0.8"},
+    ):
+        assert app_module._get_client_ip() == "203.0.113.9"
+    with app_module.app.test_request_context(
+        "/login",
         environ_base={"REMOTE_ADDR": "198.51.100.10"},
     ):
         assert app_module._get_client_ip() == "198.51.100.10"
@@ -158,19 +171,21 @@ def test_per_ip_limit_does_not_follow_a_spoofed_forwarded_for(client, clock, mon
     _ensure_user(other)
     monkeypatch.setattr(app_module, "_LOGIN_IP_MAX", 3)
     try:
-        attacker = "203.0.113.20"
+        # Same socket (the Render proxy) for everyone. The visitor is CF-Connecting-IP.
+        proxy = "10.0.0.1"
         for _ in range(3):
-            _login(client, name, "wrong-password", ip=attacker)
-        blocked = _login(client, name, _PASS, ip=attacker, headers={"X-Forwarded-For": "198.51.100.77"})
+            _login(client, name, "wrong-password", ip=proxy, cf="203.0.113.20",
+                   headers={"X-Forwarded-For": "203.0.113.20, 10.0.0.2"})
+        blocked = _login(client, name, _PASS, ip=proxy, cf="203.0.113.20",
+                         headers={"X-Forwarded-For": "198.51.100.77, 10.0.0.2"})
         text = blocked.get_data(as_text=True)
         assert blocked.status_code == 200
         assert "this network" in text
-        # A different network is not paused. Wait out the short account delay first.
+        # A different visitor on the same proxy is not paused. Wait out the account delay first.
         clock["t"] += timedelta(seconds=app_module._LOGIN_BACKOFF_CAP_S + 1)
-        ok = _login(client, name, _PASS, ip="203.0.113.21")
+        ok = _login(client, name, _PASS, ip=proxy, cf="203.0.113.21")
         assert ok.status_code in (302, 303)
-        # The spoofed address was never the bucket, so it is not paused either.
-        fresh = _login(client, other, "wrong-password", ip="198.51.100.77")
+        fresh = _login(client, other, "wrong-password", ip=proxy, cf="198.51.100.77")
         assert "this network" not in fresh.get_data(as_text=True)
     finally:
         _drop_user(name)
