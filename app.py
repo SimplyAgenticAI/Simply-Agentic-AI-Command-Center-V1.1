@@ -481,13 +481,13 @@ YOUTUBE_SCOPES = ["https://www.googleapis.com/auth/youtube.upload",
                   "https://www.googleapis.com/auth/youtube.readonly"]
 # Public base URL for OAuth redirect, e.g. https://your-app.onrender.com
 def _resolve_public_base_url() -> str:
-    """PUBLIC_BASE_URL, or the misspelled PUBLIC_BACE_URL if that is what Render has."""
+    """PUBLIC_BASE_URL. The old misspelling is used only when the correct name is empty."""
     url = (os.getenv("PUBLIC_BASE_URL") or "").strip().rstrip("/")
     if url:
         return url
     misspelled = (os.getenv("PUBLIC_BACE_URL") or "").strip().rstrip("/")
     if misspelled:
-        print("[STARTUP] WARNING: PUBLIC_BACE_URL is set. Rename that variable to PUBLIC_BASE_URL.", flush=True)
+        print("[STARTUP] WARNING: PUBLIC_BASE_URL is empty, so using PUBLIC_BACE_URL. The old name can be deleted.", flush=True)
         return misspelled
     if os.getenv("RENDER"):
         return "https://www.simplyagenticai.com"

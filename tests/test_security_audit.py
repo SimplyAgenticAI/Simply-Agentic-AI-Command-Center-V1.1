@@ -227,9 +227,19 @@ def test_public_base_url_falls_back_to_misspelled_name(monkeypatch, capsys):
     assert "PUBLIC_BASE_URL" in capsys.readouterr().out
 
 
+def test_public_base_url_ignores_misspelled_name_when_set(monkeypatch, capsys):
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://www.simplyagenticai.com")
+    monkeypatch.setenv("PUBLIC_BACE_URL", "https://wrong.example")
+    assert app_module._resolve_public_base_url() == "https://www.simplyagenticai.com"
+    assert "PUBLIC_BACE_URL" not in capsys.readouterr().out
+
+
 def test_gunicorn_config_sets_threads():
     text = Path("gunicorn.conf.py").read_text(encoding="utf-8")
     assert 'worker_class = "gthread"' in text
+    assert 'os.environ.get("GUNICORN_THREADS", "4")' in text
+    assert "max_requests = 5000" in text
+    assert "max_requests_jitter = 500" in text
     assert "workers = 1" in text
     assert "timeout" in text
     proc = Path("Procfile").read_text(encoding="utf-8")
