@@ -1,5 +1,5 @@
 <!doctype html>
-<html>
+<html lang="en">
 <!-- PHONE DETECTION: runs sync before any CSS so layout is correct from first paint -->
 <script>
 (function(){
@@ -32523,11 +32523,11 @@ window._saPlReset=function(){
   /* ── Wrap code in a full iframe-safe HTML document ── */
   function _wrapForFrame(det){
     if(det.type==='table'){
-      return '<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{margin:24px;background:#0f172a;color:#e2e8f0;font-family:system-ui,sans-serif;}</style></head><body>'+_mdTableToHtml(det.code)+'</body></html>';
+      return '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{margin:24px;background:#0f172a;color:#e2e8f0;font-family:system-ui,sans-serif;}</style></head><body>'+_mdTableToHtml(det.code)+'</body></html>';
     }
     var code = det.code;
     if(/<!DOCTYPE\s+html|<html[\s>]/i.test(code)) return code;
-    return '<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>*{box-sizing:border-box;}body{margin:0;padding:20px;font-family:system-ui,sans-serif;background:#fff;color:#64748b;}</style></head><body>'+code+'</body></html>';
+    return '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>*{box-sizing:border-box;}body{margin:0;padding:20px;font-family:system-ui,sans-serif;background:#fff;color:#64748b;}</style></head><body>'+code+'</body></html>';
   }
 
   /* ── Show the preview pane ── */
