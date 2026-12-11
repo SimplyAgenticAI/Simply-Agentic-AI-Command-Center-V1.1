@@ -480,11 +480,21 @@ YOUTUBE_CLIENT_SECRET = os.getenv("YOUTUBE_CLIENT_SECRET", "")
 YOUTUBE_SCOPES = ["https://www.googleapis.com/auth/youtube.upload",
                   "https://www.googleapis.com/auth/youtube.readonly"]
 # Public base URL for OAuth redirect, e.g. https://your-app.onrender.com
-PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
-# V16.6: on Render with no PUBLIC_BASE_URL reaching the process (confirmed by the
-# V16.5 diagnostic), use the live domain so OAuth return addresses still work.
-if not PUBLIC_BASE_URL and os.getenv("RENDER"):
-    PUBLIC_BASE_URL = "https://www.simplyagenticai.com"
+def _resolve_public_base_url() -> str:
+    """PUBLIC_BASE_URL, or the misspelled PUBLIC_BACE_URL if that is what Render has."""
+    url = (os.getenv("PUBLIC_BASE_URL") or "").strip().rstrip("/")
+    if url:
+        return url
+    misspelled = (os.getenv("PUBLIC_BACE_URL") or "").strip().rstrip("/")
+    if misspelled:
+        print("[STARTUP] WARNING: PUBLIC_BACE_URL is set. Rename that variable to PUBLIC_BASE_URL.", flush=True)
+        return misspelled
+    if os.getenv("RENDER"):
+        return "https://www.simplyagenticai.com"
+    return ""
+
+
+PUBLIC_BASE_URL = _resolve_public_base_url()
 GMAIL_SCOPES = ["https://www.googleapis.com/auth/gmail.send", "https://www.googleapis.com/auth/gmail.readonly"]
 CALENDAR_SCOPES = [
     "https://www.googleapis.com/auth/calendar.events",
@@ -2354,8 +2364,8 @@ def _load_login_attempts() -> None:
             raw = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 _LOGIN_ATTEMPTS.update(raw)
-    except Exception:
-        pass
+    except Exception as login_load_exc:
+        print(f"[AUTH] could not load login attempts: {type(login_load_exc).__name__}: {login_load_exc}", flush=True)
 
 # Load persisted lockouts (survives restarts). Must run AFTER the def above —
 # the old call site sat ~240 lines earlier and NameError'd silently.
@@ -2368,8 +2378,8 @@ def _persist_login_attempts() -> None:
         tmp = p.with_suffix(".tmp")
         tmp.write_text(json.dumps(_LOGIN_ATTEMPTS), encoding="utf-8")
         tmp.replace(p)
-    except Exception:
-        pass
+    except Exception as login_save_exc:
+        print(f"[AUTH] could not save login attempts: {type(login_save_exc).__name__}: {login_save_exc}", flush=True)
 
 def _login_key(username: str) -> str:
     return f"login:{username.lower().strip()}"
@@ -3075,6 +3085,10 @@ def _csrf_valid() -> bool:
     # Stripe webhook uses HMAC signature — exempt from session-based CSRF
     if path.startswith("/stripe/"):
         return True
+    if path.startswith("/webhook/"):
+        # Inbound action-stack webhooks authenticate with the URL token (and
+        # HMAC when a secret is set), not a browser session.
+        return True
     for prefix in _CSRF_EXEMPT_PREFIXES:
         if path.startswith(prefix):
             return True
@@ -3672,6 +3686,22 @@ def _public_trailing_slash_redirect() -> Optional[Any]:
 
 
 @app.before_request
+def _enforce_session_version() -> None:
+    """Drop a session whose password was changed or reset on another device."""
+    uname = session.get("user")
+    if not isinstance(uname, str) or not uname:
+        return None
+    try:
+        rec = (load_users().get("users") or {}).get(uname) or {}
+        current = int(rec.get("session_version") or 0)
+    except Exception:
+        return None
+    if int(session.get("sv") or 0) != current:
+        session.clear()
+    return None
+
+
+@app.before_request
 def _auth_guard() -> Optional[Any]:
     if request.path in ("/login", "/setup", "/reset", "/reset/confirm", "/reset_password", "/register", "/static", "/terms", "/privacy", "/pricing", "/showcase", "/verify", "/verify/resend", "/health", "/ping", "/favicon.ico", "/llms.txt", "/robots.txt", "/sitemap.xml"):
         return None
@@ -3992,51 +4022,76 @@ except Exception:
 # and each local backup will also be pushed to S3/Backblaze B2.
 #
 BACKUP_INTERVAL_HOURS = int(os.getenv("BACKUP_INTERVAL_HOURS", "6"))
-BACKUP_KEEP           = int(os.getenv("BACKUP_KEEP", "3"))        # 3 × 6h = 18h of local history
+BACKUP_KEEP           = int(os.getenv("BACKUP_KEEP", "14"))
+BACKUP_INCLUDE_UPLOADS = os.getenv("BACKUP_INCLUDE_UPLOADS", "").strip().lower() in ("1", "true", "yes", "on")
 BACKUP_S3_BUCKET      = os.getenv("BACKUP_S3_BUCKET", "").strip() # e.g. my-app-backups
-BACKUP_S3_ENDPOINT    = os.getenv("BACKUP_S3_ENDPOINT", "").strip() # e.g. https://s3.us-west-004.backblazeb2.com
-BACKUP_S3_REGION      = os.getenv("BACKUP_S3_REGION", "").strip()   # e.g. us-west-004 (optional)
+BACKUP_S3_ENDPOINT    = os.getenv("BACKUP_S3_ENDPOINT", "").strip() # e.g. https://<account>.r2.cloudflarestorage.com
+BACKUP_S3_REGION      = os.getenv("BACKUP_S3_REGION", "").strip()   # e.g. auto
+if not BACKUP_S3_BUCKET:
+    print("[BACKUP] WARNING: BACKUP_S3_BUCKET is not set. Backups stay on this disk only.", flush=True)
 _BACKUP_OFFSITE_STATUS = Path(DATA_DIR) / "backup_offsite_status.json"
 # Default to DATA/backups so backups land on the same persistent disk as data.
 # Override with BACKUP_DIR=/var/backups/simply_agentic if you have a separate backup volume.
 BACKUP_DIR            = Path(os.getenv("BACKUP_DIR", "") or os.path.join(DATA_DIR, "backups"))
 
-def _run_backup() -> None:
-    """Create a timestamped .tar.gz of DATA (excluding uploads/backups), prune old copies."""
-    import tarfile
-    # Dirs that are either too large or self-referential to include in backup.
-    # V18.5: video folders too — every backup was copying every clip, recording and
-    # upload (x3 kept), which filled the disk ("No space left on device").
-    _BACKUP_EXCLUDE = {"uploads", "backups", "img_jobs", "video_clips", "media_videos", "sp_media", "ve_jobs"}
-    dest = None
+def _sqlite_consistent_copy(src: Path, dest: Path) -> None:
+    """Copy a live SQLite database with the backup API so the copy is consistent."""
+    src_conn = _sqlite3.connect(str(src))
     try:
+        dest_conn = _sqlite3.connect(str(dest))
+        try:
+            src_conn.backup(dest_conn)
+        finally:
+            dest_conn.close()
+    finally:
+        src_conn.close()
+
+
+def _run_backup() -> None:
+    """Create a timestamped .tar.gz of DATA, prune old copies, optionally upload it."""
+    import tarfile
+    import tempfile
+    _BACKUP_EXCLUDE = {"backups", "img_jobs", "video_clips", "media_videos", "sp_media", "ve_jobs"}
+    if not BACKUP_INCLUDE_UPLOADS:
+        _BACKUP_EXCLUDE.add("uploads")
+    _SQLITE_SKIP = {"users.db", "users.db-wal", "users.db-shm"}
+    dest = None
+    snap = None
+    try:
+        if not BACKUP_S3_BUCKET:
+            print("[BACKUP] WARNING: BACKUP_S3_BUCKET is not set. This copy stays on local disk only.", flush=True)
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
         stamp = _utcnow().strftime("%Y%m%d_%H%M%S")
         dest  = BACKUP_DIR / f"data_{stamp}.tar.gz"
+        db = DATA / "users.db"
+        if db.is_file():
+            fd, name = tempfile.mkstemp(prefix="users-", suffix=".db")
+            os.close(fd)
+            snap = Path(name)
+            _sqlite_consistent_copy(db, snap)
         try:
             with tarfile.open(dest, "w:gz") as tar:
+                if snap is not None:
+                    tar.add(str(snap), arcname="data/users.db")
                 for child in DATA.iterdir():
-                    if child.name in _BACKUP_EXCLUDE:
+                    if child.name in _BACKUP_EXCLUDE or child.name in _SQLITE_SKIP:
                         continue
                     tar.add(str(child), arcname=f"data/{child.name}")
         except Exception:
-            try: dest.unlink()          # never leave a half-written backup eating space
-            except Exception: pass
+            try: dest.unlink()
+            except Exception as prune_exc:
+                print(f"[BACKUP] could not remove partial archive: {type(prune_exc).__name__}: {prune_exc}", flush=True)
             raise
         print(f"[BACKUP] Created {dest} ({dest.stat().st_size // 1024} KB)", flush=True)
 
-        # Prune oldest backups beyond BACKUP_KEEP
         backups = sorted(BACKUP_DIR.glob("data_*.tar.gz"), key=lambda p: p.name)
         for old in backups[:-BACKUP_KEEP]:
             try:
                 old.unlink()
                 print(f"[BACKUP] Pruned old backup: {old.name}", flush=True)
-            except Exception:
-                pass
+            except Exception as prune_exc:
+                print(f"[BACKUP] could not prune {old.name}: {type(prune_exc).__name__}: {prune_exc}", flush=True)
 
-        # Optional off-site push — Amazon S3, or any S3-compatible store
-        # (Backblaze B2, Cloudflare R2, Wasabi) via BACKUP_S3_ENDPOINT. The
-        # outcome is recorded so /api/admin/backups shows whether it worked.
         if BACKUP_S3_BUCKET:
             try:
                 import boto3  # type: ignore
@@ -4051,10 +4106,16 @@ def _run_backup() -> None:
                 print(f"[BACKUP] Uploaded to s3://{BACKUP_S3_BUCKET}/{s3_key}", flush=True)
                 save_json(_BACKUP_OFFSITE_STATUS, {"ok": True, "at": now_iso(), "key": s3_key})
             except Exception as e:
-                print(f"[BACKUP] S3 upload failed: {e}", flush=True)
+                print(f"[BACKUP] S3 upload failed: {type(e).__name__}: {e}", flush=True)
                 save_json(_BACKUP_OFFSITE_STATUS, {"ok": False, "at": now_iso(), "error": str(e)[:300]})
     except Exception as e:
-        print(f"[BACKUP] Backup failed: {e}", flush=True)
+        print(f"[BACKUP] Backup failed: {type(e).__name__}: {e}", flush=True)
+    finally:
+        if snap is not None:
+            try:
+                snap.unlink()
+            except Exception as snap_exc:
+                print(f"[BACKUP] could not remove sqlite snapshot: {type(snap_exc).__name__}: {snap_exc}", flush=True)
 
 def _backup_loop() -> None:
     """Background thread: run a backup every BACKUP_INTERVAL_HOURS hours."""
@@ -4090,12 +4151,12 @@ try:
             if _sz > BACKUP_MAX_MB * 1024 * 1024:
                 _bb.unlink()
                 _freed += _sz
-        except Exception:
-            pass
+        except Exception as prune_exc:
+            print(f"[BACKUP] could not remove oversized backup: {type(prune_exc).__name__}: {prune_exc}", flush=True)
     if _freed:
         print(f"[BACKUP] Removed oversized (video-laden) backups, freed {_freed // (1024 * 1024)} MB", flush=True)
-except Exception:
-    pass
+except Exception as prune_exc:
+    print(f"[BACKUP] oversized-backup sweep failed: {type(prune_exc).__name__}: {prune_exc}", flush=True)
 
 # Prune stale backups immediately on startup so a BACKUP_KEEP change takes effect now
 try:
@@ -4105,12 +4166,12 @@ try:
         try:
             _ob.unlink()
             _pruned += 1
-        except Exception:
-            pass
+        except Exception as prune_exc:
+            print(f"[BACKUP] could not prune {getattr(_ob, 'name', _ob)}: {type(prune_exc).__name__}: {prune_exc}", flush=True)
     if _pruned:
         print(f"[BACKUP] Startup pruned {_pruned} old backup(s), keeping {BACKUP_KEEP}.", flush=True)
-except Exception:
-    pass
+except Exception as prune_exc:
+    print(f"[BACKUP] startup prune failed: {type(prune_exc).__name__}: {prune_exc}", flush=True)
 
 try:
     _migrate_json_to_sqlite()
@@ -6020,11 +6081,22 @@ def _user_smtp_settings(u: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     smtp = (((u or {}).get("settings") or {}).get("smtp") or {})
     if not isinstance(smtp, dict):
         smtp = {}
+    raw_pass = (smtp.get("pass") or "").strip()
+    plain_pass = _decrypt_field(raw_pass)
+    uname = ((u or {}).get("username") or "").strip()
+    if raw_pass and not raw_pass.startswith("enc:") and _FERNET and uname and plain_pass:
+        def _enc_smtp(rec, _plain=plain_pass):
+            rec.setdefault("settings", {}).setdefault("smtp", {})["pass"] = _encrypt_field(_plain)
+            return rec
+        try:
+            update_user(uname, _enc_smtp)
+        except Exception as enc_exc:
+            print(f"[SMTP] could not encrypt stored password for {uname}: {type(enc_exc).__name__}: {enc_exc}", flush=True)
     return {
         "host": (smtp.get("host") or "").strip() or SMTP_HOST,
         "port": int(smtp.get("port") or SMTP_PORT),
         "user": (smtp.get("user") or "").strip(),
-        "pass": (smtp.get("pass") or "").strip(),
+        "pass": plain_pass,
         "from_name": (smtp.get("from_name") or "").strip() or SMTP_FROM_NAME
     }
 
@@ -6769,7 +6841,7 @@ def _send_booking_email_for_user(u: Dict[str, Any], to_addr: str, subject: str, 
     SMTP is sufficient and simpler for a confirmation email."""
     if not to_addr:
         return False, "no_recipient"
-    smtp = (u.get("settings") or {}).get("smtp") or {}
+    smtp = _user_smtp_settings(u)
     from_name = (smtp.get("from_name") or "").strip() \
         or (_load_operator_profile(u.get("username", "")).get("display_name") or "").strip() \
         or APP_TITLE
@@ -6826,8 +6898,8 @@ def _gmail_creds_for_user(u: Optional[Dict[str, Any]]) -> Tuple[Optional[str], s
         if err == "__INVALID_GRANT__" or "__INVALID_GRANT__" in (err or ""):
             try:
                 _save_user_gmail_oauth(u, None)
-            except Exception:
-                pass
+            except Exception as gmail_exc:
+                print(f"[EMAIL] could not clear expired Gmail token: {type(gmail_exc).__name__}: {gmail_exc}", flush=True)
             return None, "Your Gmail connection has expired. Please go to Settings → Email and reconnect Gmail."
         return None, err or "Gmail session expired. Disconnect and reconnect Gmail."
     if refreshed:
@@ -6995,8 +7067,8 @@ def _email_fail_note(subject: str, reason: str) -> None:
     instead of only in the server log. Email addresses are removed."""
     try:
         _diag_note("email_failed", _EMAIL_ADDR_RE.sub("<email>", f"{(subject or '')[:60]} — {reason}"))
-    except Exception:
-        pass
+    except Exception as note_exc:
+        print(f"[EMAIL] could not record email failure: {type(note_exc).__name__}: {note_exc}", flush=True)
 
 
 # ── Inbox reading (V20.5) ─────────────────────────────────────────────────────
@@ -10175,14 +10247,14 @@ def api_action_stack_schedules_tick():
         # Resume Action Stack runs that are due (additive fix)
         try:
             _resume_due_runs_once()
-        except Exception:
-            pass
+        except Exception as resume_exc:
+            print(f"[SCHED] resume due runs failed: {type(resume_exc).__name__}: {resume_exc}", flush=True)
         # CRM automations (sequences, reminders) - additive
         try:
             _crm_tick_once()
             _daemon_heartbeat("crm-tick")
-        except Exception:
-            pass
+        except Exception as crm_exc:
+            print(f"[SCHED] crm tick failed: {type(crm_exc).__name__}: {crm_exc}", flush=True)
         # Evict stale in-memory jobs to prevent memory leaks
         try:
             _image_jobs_evict_old()
@@ -10836,6 +10908,7 @@ def api_change_password():
     # Atomic single-row write so a concurrent settings save can't clobber it.
     def _set_pw(rec):
         rec["password_hash"] = generate_password_hash(new_pw)
+        rec["session_version"] = int(rec.get("session_version") or 0) + 1
         return rec
     update_user(uname, _set_pw)
     _audit_log("password_changed", {}, username=uname)
@@ -10943,7 +11016,7 @@ def api_set_user_settings():
         if smtp_user != "":
             rec["settings"]["smtp"]["user"] = smtp_user
         if smtp_pass != "":
-            rec["settings"]["smtp"]["pass"] = smtp_pass
+            rec["settings"]["smtp"]["pass"] = _encrypt_field(smtp_pass)
         if smtp_from_name != "":
             rec["settings"]["smtp"]["from_name"] = smtp_from_name
         return rec
@@ -16640,6 +16713,7 @@ def login_post():
 
     session.clear()  # Prevent session fixation — regenerate session on login
     session["user"] = username
+    session["sv"] = int(((load_users().get("users") or {}).get(username) or {}).get("session_version") or 0)
     session.permanent = bool(remember)
     if remember:
         pass  # session lifetime already set at startup in app.config
@@ -16724,6 +16798,7 @@ def verify_2fa_post():
     session.pop("_2fa_pending_user", None)
     session.clear()  # Prevent session fixation — regenerate session on 2FA verify
     session["user"] = pending
+    session["sv"] = int(((load_users().get("users") or {}).get(pending) or {}).get("session_version") or 0)
     session.permanent = bool(remember)
     if remember:
         pass  # session lifetime already set at startup in app.config
@@ -16979,8 +17054,8 @@ def register_post():
     if not is_first_user and seat_code:
         try:
             _claim_seat_code(seat_code, username)
-        except Exception:
-            pass
+        except Exception as seat_exc:
+            print(f"[AUTH] could not claim seat during signup: {type(seat_exc).__name__}: {seat_exc}", flush=True)
 
     session["user"] = username
     session.permanent = True
@@ -17137,8 +17212,8 @@ def verify_email_post():
     if not is_first and seat_code:
         try:
             _claim_seat_code(seat_code, username)
-        except Exception:
-            pass
+        except Exception as seat_exc:
+            print(f"[AUTH] could not claim seat during signup: {type(seat_exc).__name__}: {seat_exc}", flush=True)
 
     # Consume the pending token
     pending.pop(token, None)
@@ -17374,11 +17449,10 @@ def admin_impersonate(username: str):
             "admin": real_uname,
             "impersonating": username,
             "at": now_iso(),
-            "ip": (request.headers.get("X-Forwarded-For") or request.remote_addr or ""),
+            "ip": _get_client_ip() or (request.remote_addr or ""),
         })
-    except Exception:
-        pass
-    return redirect(url_for("index"))
+    except Exception as imp_exc:
+        print(f"[AUTH] impersonation log failed: {type(imp_exc).__name__}: {imp_exc}", flush=True)
 
 
 @app.get("/admin/exit_impersonation")
@@ -17504,29 +17578,12 @@ def stripe_webhook():
     if not ok:
         return jsonify({"error": "Invalid signature"}), 400
 
-    # Idempotency: Stripe can deliver the same event more than once (and a
-    # replay within the signature window is valid). Short-circuit if we've
-    # already processed this event id so handlers run exactly once.
+    # Idempotency: look up the event id, but do not record it until handling
+    # succeeds. A failure returns 5xx so Stripe delivers the event again.
     _evt_id = (event.get("id") or "").strip()
     if _evt_id:
-        _now_ts = _utcnow().timestamp()
-        _already = {"hit": False}
-        def _mark(seen):
-            if not isinstance(seen, dict):
-                seen = {}
-            # prune entries older than 24h
-            seen = {k: v for k, v in seen.items() if (_now_ts - float(v or 0)) < 86400}
-            if _evt_id in seen:
-                _already["hit"] = True
-            else:
-                seen[_evt_id] = _now_ts
-            return seen
-        try:
-            update_json(DATA / "stripe_events.json", {}, _mark)
-        except Exception as _dedup_exc:
-            # V21.6: was a silent pass; a broken dedup store means retries get re-processed
-            print(f"[WEBHOOK] stripe_events dedup error: {type(_dedup_exc).__name__}: {_dedup_exc}", flush=True)
-        if _already["hit"]:
+        _seen = load_json(DATA / "stripe_events.json", {}) or {}
+        if isinstance(_seen, dict) and _evt_id in _seen:
             return jsonify({"ok": True, "duplicate": True})
 
     if event.get("type") == "checkout.session.completed":
@@ -17544,7 +17601,11 @@ def stripe_webhook():
         plan = _plan_for_price(paid_price) or (
             _plan_from_stripe_session(session_id, obj) if session_id else "solo")
         if session_id:
-            _generate_seat_for_stripe(email, customer_id, session_id, name=name, plan=plan)
+            try:
+                _generate_seat_for_stripe(email, customer_id, session_id, name=name, plan=plan)
+            except Exception as checkout_exc:
+                print(f"[WEBHOOK] checkout.session.completed failed: {type(checkout_exc).__name__}: {checkout_exc}", flush=True)
+                return jsonify({"ok": False, "error": "checkout handling failed"}), 500
 
     # Trial ending soon — send email 3 days before
     if event.get("type") == "customer.subscription.trial_will_end":
@@ -17719,9 +17780,23 @@ Need help? Just reply to this email.
                 if changed:
                     data["seats"] = seats
                     _save_seats(data)
-        except Exception:
-            pass
+        except Exception as paid_exc:
+            print(f"[WEBHOOK] invoice.paid / subscription.updated failed: {type(paid_exc).__name__}: {paid_exc}", flush=True)
+            return jsonify({"ok": False, "error": "subscription update failed"}), 500
 
+    if _evt_id:
+        _now_ts = _utcnow().timestamp()
+        def _mark(seen, _eid=_evt_id, _ts=_now_ts):
+            if not isinstance(seen, dict):
+                seen = {}
+            seen = {k: v for k, v in seen.items() if (_ts - float(v or 0)) < 86400}
+            seen[_eid] = _ts
+            return seen
+        try:
+            update_json(DATA / "stripe_events.json", {}, _mark)
+        except Exception as mark_exc:
+            print(f"[WEBHOOK] could not record processed event: {type(mark_exc).__name__}: {mark_exc}", flush=True)
+            return jsonify({"ok": False, "error": "could not record event"}), 500
     return jsonify({"ok": True})
 
 
@@ -17776,8 +17851,8 @@ def stripe_manage():
             if seat.get("claimed_by") == uname and seat.get("stripe_customer_id"):
                 customer_id = seat["stripe_customer_id"]
                 break
-    except Exception:
-        pass
+    except Exception as seat_exc:
+        print(f"[STRIPE] could not look up billing customer: {type(seat_exc).__name__}: {seat_exc}", flush=True)
 
     if not customer_id:
         return (
@@ -17815,8 +17890,8 @@ def api_stripe_portal_url():
             if seat.get("claimed_by") == uname and seat.get("stripe_customer_id"):
                 customer_id = seat["stripe_customer_id"]
                 break
-    except Exception:
-        pass
+    except Exception as seat_exc:
+        print(f"[STRIPE] could not look up billing customer: {type(seat_exc).__name__}: {seat_exc}", flush=True)
 
     if not customer_id:
         return jsonify({"ok": False, "error": "No billing record found for this account"})
@@ -17959,10 +18034,11 @@ def reset_password_post():
                 data["users"][username] = u
                 save_users(data)
                 return render_template_string(RESET_HTML, app_title=APP_NAME, error="Reset token has expired. Please request a new one.", token=None, ok=None)
-        except Exception:
-            pass
+        except Exception as reset_exc:
+            print(f"[AUTH] reset token expiry check failed: {type(reset_exc).__name__}: {reset_exc}", flush=True)
 
     u["password_hash"] = generate_password_hash(new_password)
+    u["session_version"] = int(u.get("session_version") or 0) + 1
     u["reset"]["token_hash"] = ""
     u["reset"]["created_at"] = None
     u["updated_at"] = now_iso()
@@ -28994,8 +29070,8 @@ def api_webhook_receive(token: str):
         try:
             with app.app_context():
                 _run_action_stack_engine(run)
-        except Exception:
-            pass
+        except Exception as wh_exc:
+            print(f"[WEBHOOK] action stack failed: {type(wh_exc).__name__}: {wh_exc}", flush=True)
     threading.Thread(target=_bg, daemon=True).start()
 
     # Update trigger count
@@ -30069,7 +30145,7 @@ def _tool_risk(name: str) -> str:
 # web page / document can't silently trigger a CRM write. (send_email is already
 # confirm-risk.)
 _EXTERNAL_CONTENT_TOOLS = {"read_url", "research", "research_prospect", "scan_market", "find_intent_signals",
-                           "analyze_website", "find_leads", "read_inbox"}
+                           "analyze_website", "find_leads", "read_inbox", "review_inbox"}
 # Slow web tools run in a side thread while the chat stream sends SSE comment
 # heartbeats, so the connection never sits silent for a minute.
 _SLOW_TOOLS = {"analyze_website", "find_leads", "research_prospect", "scan_market", "find_intent_signals", "read_inbox",
@@ -30101,7 +30177,7 @@ def _result_card_blocks(cards: List[Dict[str, Any]]) -> str:
     return "".join("\n[result_card]" + json.dumps(c, ensure_ascii=False).replace("[/", "[\\/") + "[/result_card]"
                    for c in cards if isinstance(c, dict))
 _MUTATING_TOOLS = {"crm_add_client", "crm_log_activity", "draft_social_post", "save_to_vault", "build_growth_playbook", "add_to_notepad",
-                   "draft_emails_to_contacts"}
+                   "draft_emails_to_contacts", "create_calendar_task"}
 
 
 def _effective_tool_risk(name: str, external_used: bool) -> str:
@@ -31412,16 +31488,16 @@ def _load_team_invites() -> Dict[str, Any]:
         if TEAM_INVITES_PATH.exists():
             with open(TEAM_INVITES_PATH) as f:
                 return json.load(f)
-    except Exception:
-        pass
+    except Exception as inv_exc:
+        print(f"[TEAM] could not load invites: {type(inv_exc).__name__}: {inv_exc}", flush=True)
     return {}
 
 def _save_team_invites(data: Dict[str, Any]) -> None:
     try:
         with open(TEAM_INVITES_PATH, "w") as f:
             json.dump(data, f, indent=2)
-    except Exception:
-        pass
+    except Exception as inv_exc:
+        print(f"[TEAM] could not save invites: {type(inv_exc).__name__}: {inv_exc}", flush=True)
 
 def _create_team_invite(owner_username: str, invitee_email: str) -> Tuple[bool, str, str]:
     """Create a team invite token. Returns (ok, token_or_error, msg)."""
@@ -31910,8 +31986,9 @@ def team_join_page(token):
   <p class='sub'><strong style='color:#c4b5fd;'>{owner}</strong> has invited you to join their team.</p>
   <div class='invite-info'>You'll get access to the <strong>{plan_name}</strong> plan features.</div>
   <form method='POST'>
-    <label>Choose a username</label>
-    <input name='username' type='text' placeholder='yourname' required autocomplete='off'/>
+    <input type='hidden' name='_csrf_token' value='{_html_escape(_csrf_token_for_session())}'/>
+    <label for='join-username'>Choose a username</label>
+    <input id='join-username' name='username' type='text' placeholder='yourname' required autocomplete='off'/>
     <label>Create a password</label>
     <input name='password' type='password' placeholder='At least 8 characters' required/>
     <label>Confirm password</label>
@@ -31951,8 +32028,9 @@ def team_join_accept(token):
   <p class='sub'><strong style='color:#c4b5fd;'>{owner}</strong> invited you to join their team.</p>
   <div class='invite-info'>You'll get access to the <strong>{plan_name}</strong> plan features.</div>
   <form method='POST'>
-    <label>Choose a username</label>
-    <input name='username' type='text' value='{username}' required autocomplete='off'/>
+    <input type='hidden' name='_csrf_token' value='{_html_escape(_csrf_token_for_session())}'/>
+    <label for='join-username'>Choose a username</label>
+    <input id='join-username' name='username' type='text' value='{_html_escape(username)}' required autocomplete='off'/>
     <label>Create a password</label>
     <input name='password' type='password' required/>
     <label>Confirm password</label>
@@ -33015,6 +33093,22 @@ _VE_MIME_MAP = {
     'm4v': 'video/mp4', '3gp': 'video/3gpp'
 }
 
+def _ve_claim(vid_dir: Path, uname: str) -> None:
+    try:
+        (vid_dir / "owner").write_text(uname or "", encoding="utf-8")
+    except Exception as own_exc:
+        print(f"[VE] could not record video owner: {type(own_exc).__name__}: {own_exc}", flush=True)
+
+
+def _ve_owned_by(vid_id: str, uname: str) -> bool:
+    owner_path = _VE_TEMP / vid_id / "owner"
+    try:
+        owner = owner_path.read_text(encoding="utf-8").strip()
+    except Exception:
+        return False
+    return bool(owner) and owner == (uname or "")
+
+
 @app.get("/api/video/stream/<vid_id>")
 def api_video_stream(vid_id):
     """Serve the uploaded video with HTTP range-request support so the browser can seek."""
@@ -33023,6 +33117,8 @@ def api_video_stream(vid_id):
         return jsonify({"ok": False, "error": "Not authenticated"}), 401
     if not re.match(r'^[a-f0-9]+$', vid_id):
         return jsonify({"ok": False, "error": "Invalid ID"}), 400
+    if not _ve_owned_by(vid_id, u.get("username", "")):
+        return jsonify({"ok": False, "error": "Video not found — please re-upload."}), 404
     vid_dir = _VE_TEMP / vid_id
     orig_files = list(vid_dir.glob("original.*")) if vid_dir.exists() else []
     if not orig_files:
@@ -33092,6 +33188,7 @@ def api_video_upload():
         vid_id  = uuid.uuid4().hex[:16]
         vid_dir = _VE_TEMP / vid_id
         vid_dir.mkdir(parents=True, exist_ok=True)
+        _ve_claim(vid_dir, u.get("username", ""))
         dest = vid_dir / f"original.{ext}"
         try:
             written = 0
@@ -33121,6 +33218,7 @@ def api_video_upload():
         vid_id  = uuid.uuid4().hex[:16]
         vid_dir = _VE_TEMP / vid_id
         vid_dir.mkdir(parents=True, exist_ok=True)
+        _ve_claim(vid_dir, u.get("username", ""))
         dest = vid_dir / f"original.{ext}"
         f.save(str(dest))
 
@@ -33140,7 +33238,7 @@ def api_video_autoclip():
     body = request.get_json(force=True) or {}
     vid_id = (body.get("video_id") or "").strip()
     duration = float(body.get("duration") or 0)
-    if not vid_id:
+    if not vid_id or not re.match(r"^[a-f0-9]+$", vid_id):
         return jsonify({"ok": False, "error": "No video_id provided"}), 400
     vid_dir = _VE_TEMP / vid_id
     orig_files = list(vid_dir.glob("original.*")) if vid_dir.exists() else []
@@ -33228,7 +33326,7 @@ def api_video_export():
     vid_id = (body.get("video_id") or "").strip()
     start = float(body.get("start") or 0)
     end = float(body.get("end") or 0)
-    if not vid_id:
+    if not vid_id or not re.match(r"^[a-f0-9]+$", vid_id):
         return jsonify({"ok": False, "error": "No video_id provided"}), 400
     if end <= start:
         return jsonify({"ok": False, "error": "End must be after start"}), 400
@@ -33267,7 +33365,7 @@ def api_video_extract_audio():
     vid_id = (body.get("video_id") or "").strip()
     start  = float(body.get("start") or 0)
     end    = float(body.get("end") or 0)
-    if not vid_id:
+    if not vid_id or not re.match(r"^[a-f0-9]+$", vid_id):
         return jsonify({"ok": False, "error": "No video_id provided"}), 400
     vid_dir = _VE_TEMP / vid_id
     orig_files = list(vid_dir.glob("original.*")) if vid_dir.exists() else []
@@ -33300,6 +33398,8 @@ def api_video_download(export_id):
     # sanitize
     if not re.match(r'^[a-f0-9]+$', vid_id) or not re.match(r'^[a-f0-9]+$', clip_id):
         return jsonify({"ok": False, "error": "Invalid ID format"}), 400
+    if not _ve_owned_by(vid_id, u.get("username", "")):
+        return jsonify({"ok": False, "error": "Clip not found or expired"}), 404
     # check for mp4 or mp3
     clip_path_mp4 = _VE_TEMP / vid_id / f"clip_{clip_id}.mp4"
     clip_path_mp3 = _VE_TEMP / vid_id / f"clip_{clip_id}.mp3"
@@ -33560,9 +33660,13 @@ def _vc_reslice_words(c: Dict[str, Any], new_words: List[Dict[str, Any]]) -> Non
             w["w"] = fixed
     c["words"], c["deleted"] = new_words, deleted
 
+CLIP_LINK_DAYS = int(os.getenv("CLIP_LINK_DAYS", "30"))
+
+
 def _vc_signer():
-    from itsdangerous import URLSafeSerializer
-    return URLSafeSerializer(app.secret_key, salt="vclip-public")
+    from itsdangerous import URLSafeTimedSerializer
+    return URLSafeTimedSerializer(app.secret_key, salt="vclip-public")
+
 
 def _vc_public_url(uname: str, cid: str, base: str = "") -> str:
     """Signed public clip link. Pass `base` from background jobs (no request)."""
@@ -34715,7 +34819,7 @@ def vclip_public(token):
     """Signed public link to a rendered clip (used as media_url for social posting)."""
     from flask import send_file as _sf
     try:
-        uname, cid = _vc_signer().loads(token)
+        uname, cid = _vc_signer().loads(token, max_age=CLIP_LINK_DAYS * 86400)
     except Exception:
         return "Not found", 404
     p = _vc_file(str(uname), _vc_get(str(uname), str(cid)))
@@ -36791,13 +36895,19 @@ _EXT_POPUP_JS = '(function () {\n  var PRESET_URL  = (typeof SA_PRESET_URL  !== 
 def _ext_api_key_for_user(username: str) -> str:
     users_data = load_users()
     user_rec   = (users_data.get("users") or {}).get(username, {})
-    key = (user_rec.get("settings") or {}).get("extension_api_key", "")
-    if not key:
-        key = secrets.token_hex(32)
-        user_rec.setdefault("settings", {})["extension_api_key"] = key
+    stored = ((user_rec.get("settings") or {}).get("extension_api_key") or "")
+    plain = _decrypt_field(stored) if stored else ""
+    if not plain:
+        plain = secrets.token_hex(32)
+        user_rec.setdefault("settings", {})["extension_api_key"] = _encrypt_field(plain)
         users_data["users"][username] = user_rec
         save_users(users_data)
-    return key
+        return plain
+    if stored and not stored.startswith("enc:") and _FERNET:
+        user_rec.setdefault("settings", {})["extension_api_key"] = _encrypt_field(plain)
+        users_data["users"][username] = user_rec
+        save_users(users_data)
+    return plain
 
 
 def _ext_authenticate(request_obj) -> Optional[str]:
@@ -36806,7 +36916,8 @@ def _ext_authenticate(request_obj) -> Optional[str]:
         return None
     for uname, urec in (load_users().get("users") or {}).items():
         stored = (urec.get("settings") or {}).get("extension_api_key", "")
-        if stored and hmac.compare_digest(stored, key):
+        plain = _decrypt_field(stored) if stored else ""
+        if plain and hmac.compare_digest(plain, key):
             return None if _account_lapsed(uname) else uname   # V19.7: lapsed keys stop working
     return None
 
@@ -36852,7 +36963,7 @@ def api_extension_rotate_key():
     rec = (data.get("users") or {}).get(uname)
     if not rec:
         return jsonify({"ok": False, "error": "User not found"}), 404
-    rec.setdefault("settings", {})["extension_api_key"] = new_key
+    rec.setdefault("settings", {})["extension_api_key"] = _encrypt_field(new_key)
     data["users"][uname] = rec
     save_users(data)
     base = PUBLIC_BASE_URL or ""
@@ -39241,7 +39352,7 @@ def _sp_media_file(uname: str, url: str) -> Tuple[Optional[Path], bool, str]:
     m = re.search(r"/vclip/([^/?#]+)\.mp4", url)
     if m:
         try:
-            owner, cid = _vc_signer().loads(m.group(1))
+            owner, cid = _vc_signer().loads(m.group(1), max_age=CLIP_LINK_DAYS * 86400)
             p = _vc_file(str(owner), _vc_get(str(owner), str(cid)))
             if p and str(owner) == uname:
                 return p, False, ""
@@ -39929,11 +40040,14 @@ def _bg_schedule_tick():
         _bg_evict_counter += 1
         if _bg_evict_counter % 10 == 0:
             try: _prune_logs_dir()
-            except Exception: pass
+            except Exception as prune_exc:
+                print(f"[SCHED] log prune failed: {type(prune_exc).__name__}: {prune_exc}", flush=True)
             try: _ve_jobs_prune()
-            except Exception: pass
+            except Exception as ve_exc:
+                print(f"[SCHED] video job prune failed: {type(ve_exc).__name__}: {ve_exc}", flush=True)
             try: _image_jobs_evict_old()
-            except Exception: pass
+            except Exception as img_exc:
+                print(f"[SCHED] image job prune failed: {type(img_exc).__name__}: {img_exc}", flush=True)
         _bst.sleep(60)
 
 _bg_sched_thread = threading.Thread(target=_bg_schedule_tick, daemon=True, name="sa-scheduler")
