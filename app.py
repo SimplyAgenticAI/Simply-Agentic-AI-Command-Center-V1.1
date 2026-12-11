@@ -3494,7 +3494,9 @@ def health_check() -> Any:
                         "stripe_webhook_secret_set": bool(STRIPE_WEBHOOK_SECRET),
                         "field_encryption_on": bool(_FERNET),
                         "ig_last_connect": dict(_IG_LAST), "last_bg_publish": dict(_SP_BG_LAST),
-                        "diag": load_json(DATA / "diag_last.json", {}) or {}, "disk": _disk_report()})
+                        "diag": load_json(DATA / "diag_last.json", {}) or {},
+                        "last_job_failure": _last_job_failure(),
+                        "disk": _disk_report()})
     except Exception:
         return jsonify({"status": "error", "detail": "Storage unavailable"}), 503
 
@@ -20167,42 +20169,421 @@ def _crm_response_text(resp: Any) -> str:
 
 # V21.3: when the platform OpenAI key is out of credits, every lead search burned two
 # failing calls (one per web-search tool name). Skip OpenAI web search for 15 minutes
-# after an insufficient_quota error; the Bing/DuckDuckGo search still runs.
+# after a quota/credit/auth error. A configured alternate provider (the user's own
+# OpenAI key, or Claude web search) runs before Bing/DuckDuckGo scraping.
 _OPENAI_QUOTA_DEAD_UNTIL = 0.0
+_OPENAI_BILLING_KIND = "openai_quota"
+
+_OPENAI_QUOTA_MARKERS = (
+    "insufficient_quota",
+    "credit_balance_exhausted",
+    "exceeded your current quota",
+    "billing_hard_limit",
+)
+_JOB_ALERT_LOCK = threading.Lock()
+_JOB_ALERT_WINDOW_S = 24 * 60 * 60
+_ALERT_SECRET_RE = re.compile(r"sk-[A-Za-z0-9_\-]{6,}|Bearer\s+[A-Za-z0-9._\-]{8,}", re.I)
+
+
+def _exc_blob(e: Exception) -> str:
+    """Lowercased code + message, for classifying provider errors. Not for display."""
+    parts = [str(e or "")]
+    for attr in ("code", "type", "status_code"):
+        try:
+            v = getattr(e, attr, None)
+            if v:
+                parts.append(str(v))
+        except Exception:
+            pass
+    try:
+        err = getattr(e, "error", None)
+        if err is not None:
+            parts.append(str(getattr(err, "code", "") or ""))
+            parts.append(str(getattr(err, "type", "") or ""))
+    except Exception:
+        pass
+    return " ".join(parts).lower()
 
 
 def _is_openai_quota_error(e: Exception) -> bool:
-    try:
-        from openai import RateLimitError, AuthenticationError
-        if not isinstance(e, (RateLimitError, AuthenticationError)):
-            return False
-    except ImportError:
-        return False
-    code = getattr(e, "code", None) or getattr(getattr(e, "error", None), "code", None) or ""
-    if code:
-        return str(code) == "insufficient_quota"
-    return "insufficient_quota" in str(e)
+    """True for out-of-credits / quota, including credit_balance_exhausted.
 
-
-def _crm_openai_web_search(query: str, niche: str, location: str, max_results: int = 12) -> List[Dict[str, Any]]:
-    """Use OpenAI with the web_search tool to find real businesses.
-    Falls back silently if the model/account doesn't support web search.
+    OpenAI has no reliable public balance API, so this error IS the low-credit signal.
+    A plain rate limit (429 without a quota/credit code) is not a quota error.
     """
-    global _OPENAI_QUOTA_DEAD_UNTIL
+    blob = _exc_blob(e)
+    if any(m in blob for m in _OPENAI_QUOTA_MARKERS):
+        return True
+    try:
+        from openai import RateLimitError
+        if isinstance(e, RateLimitError) and any(m in blob for m in ("quota", "credit", "billing")):
+            return True
+    except ImportError:
+        pass
+    return False
+
+
+def _is_openai_auth_error(e: Exception) -> bool:
+    if _is_openai_quota_error(e):
+        return False
+    try:
+        from openai import AuthenticationError
+        if isinstance(e, AuthenticationError):
+            return True
+    except ImportError:
+        pass
+    blob = _exc_blob(e)
+    return any(m in blob for m in ("invalid_api_key", "invalid api key", "incorrect api key"))
+
+
+def _is_anthropic_quota_error(e: Exception) -> bool:
+    blob = _exc_blob(e)
+    return any(m in blob for m in (
+        "credit balance is too low",
+        "purchase credits",
+        "plans & billing",
+        "credit_balance_too_low",
+        "credit_balance_exhausted",
+    ))
+
+
+def _is_anthropic_auth_error(e: Exception) -> bool:
+    if _is_anthropic_quota_error(e):
+        return False
+    blob = _exc_blob(e)
+    if type(e).__module__.startswith("anthropic") and any(
+            m in blob for m in ("authentication", "api key", "x-api-key", "401")):
+        return True
+    return any(m in blob for m in ("invalid x-api-key", "authentication_error"))
+
+
+def _billing_error_kind(e: Exception, provider: str = "") -> str:
+    """'openai_quota' | 'openai_auth' | 'anthropic_quota' | 'anthropic_auth' | ''."""
+    prov = provider or ("anthropic" if type(e).__module__.startswith("anthropic") else "openai")
+    if prov == "anthropic":
+        if _is_anthropic_quota_error(e):
+            return "anthropic_quota"
+        if _is_anthropic_auth_error(e):
+            return "anthropic_auth"
+        return ""
+    if _is_openai_quota_error(e):
+        return "openai_quota"
+    if _is_openai_auth_error(e):
+        return "openai_auth"
+    return ""
+
+
+def _scrub_alert_text(text: Any) -> str:
+    """Strip key-shaped tokens before an alert, health record, or log line."""
+    return _ALERT_SECRET_RE.sub("[redacted]", str(text or ""))[:400]
+
+
+def _job_alert_path() -> Path:
+    return DATA / "job_alert_state.json"
+
+
+def _job_alert_now() -> float:
+    return time.time()
+
+
+def _last_job_failure() -> Dict[str, Any]:
+    """Last recorded scheduler / provider failure for the admin health view."""
+    try:
+        data = load_json(_job_alert_path(), {}) or {}
+        last = data.get("last") if isinstance(data, dict) else None
+        if isinstance(last, dict):
+            return {
+                "job": str(last.get("job") or "")[:80],
+                "error_type": str(last.get("error_type") or "")[:80],
+                "ts": str(last.get("ts") or "")[:40],
+                "fallback": str(last.get("fallback") or "")[:120],
+                "detail": _scrub_alert_text(last.get("detail") or ""),
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def _platform_owner_email() -> str:
+    """Where owner alerts go. Uses an owner/admin env address when one is set,
+    otherwise SMTP_USER — the same mailbox that already gets signup alerts.
+    Sent through the existing SMTP settings (SMTP_HOST / SMTP_PORT / SMTP_USER / SMTP_PASS).
+    """
+    for name in ("ADMIN_EMAIL", "OWNER_EMAIL", "PLATFORM_OWNER_EMAIL", "ALERT_EMAIL"):
+        val = (os.getenv(name) or "").strip()
+        if val and EMAIL_RE.match(val):
+            return val
+    val = (SMTP_USER or "").strip()
+    if val and EMAIL_RE.match(val):
+        return val
+    return ""
+
+
+def _admin_usernames() -> List[str]:
+    try:
+        users = (load_users().get("users") or {})
+    except Exception:
+        return []
+    names = [n for n, u in users.items() if isinstance(u, dict) and u.get("is_admin") is True]
+    if names:
+        return names
+    first = _legacy_first_username(users)
+    return [first] if first else []
+
+
+def _notify_platform_owner(title: str, body: str) -> None:
+    """Email the owner via existing SMTP and push an in-app admin notification."""
+    addr = _platform_owner_email()
+    if addr:
+        try:
+            _send_platform_email(addr, title[:180], body)
+        except Exception:
+            pass
+    short = body.strip().splitlines()
+    summary = " ".join(short[:6])[:240]
+    for name in _admin_usernames():
+        try:
+            _notif_push(name, title[:120], summary, "error", "/health")
+        except Exception:
+            pass
+
+
+def _alert_job_failure(job: str, error_type: str, detail: str, fallback: str = "") -> bool:
+    """Record a scheduler or provider failure and tell the owner.
+
+    At most one notification per error_type per 24 hours. The latest failure is
+    always stored for /health, even when the notification is suppressed.
+    Returns True when a notification was sent.
+    """
+    job_s = (job or "scheduled_job")[:80]
+    kind = (error_type or "unknown")[:80]
+    detail_s = _scrub_alert_text(detail)
+    fallback_s = (fallback or "none")[:120]
+    when = now_iso()
+    rec = {"job": job_s, "error_type": kind, "ts": when, "fallback": fallback_s, "detail": detail_s}
+    send = False
+    try:
+        with _JOB_ALERT_LOCK:
+            def _mutate(d: Any) -> Dict[str, Any]:
+                nonlocal send
+                if not isinstance(d, dict):
+                    d = {}
+                d["last"] = rec
+                sent = d.get("sent") if isinstance(d.get("sent"), dict) else {}
+                try:
+                    last_ts = float(sent.get(kind) or 0)
+                except (TypeError, ValueError):
+                    last_ts = 0.0
+                if _job_alert_now() - last_ts >= _JOB_ALERT_WINDOW_S:
+                    sent[kind] = _job_alert_now()
+                    send = True
+                d["sent"] = sent
+                return d
+            update_json(_job_alert_path(), {}, _mutate)
+    except Exception:
+        send = True
+    try:
+        _diag_note("job_failure", f"{job_s} | {kind} | fallback={fallback_s} | {detail_s}", where=job_s)
+    except Exception:
+        pass
+    if not send:
+        return False
+    lines = [
+        "A scheduled job on Simply Agentic AI needs attention.",
+        "",
+        f"Job: {job_s}",
+        f"Error type: {kind}",
+        f"Time: {when}",
+        f"Fallback used: {fallback_s}",
+        f"Detail: {detail_s}",
+    ]
+    if kind.endswith("_quota"):
+        lines += [
+            "",
+            "This quota error is the low-credit signal. OpenAI and Anthropic do not "
+            "expose a reliable public balance API, so a quota or credit error means "
+            "that provider's key is out of credits.",
+        ]
+    lines += [
+        "",
+        "Alerts are limited to one per error type per 24 hours. "
+        "The latest failure is on /health for admins.",
+    ]
+    _notify_platform_owner(f"[{APP_TITLE}] Job alert: {job_s} ({kind})", "\n".join(lines))
+    return True
+
+
+def _note_scheduled_exception(job: str, e: Exception) -> None:
+    """Log a scheduler job failure and alert the owner (rate-limited)."""
+    detail = _scrub_alert_text(f"{type(e).__name__}: {e}")
+    try:
+        _log("WARNING", f"{job} error", error=detail[:200])
+    except Exception:
+        pass
+    try:
+        _capture_error(e, context=job)
+    except Exception:
+        pass
+    kind = _billing_error_kind(e) or f"scheduler:{job}:{type(e).__name__}"
+    try:
+        _alert_job_failure(job, kind, detail)
+    except Exception:
+        pass
+
+
+def _guard_scheduled_job(job: str, fn) -> None:
+    """Run one scheduler step. Failures are recorded and do not stop the loop."""
+    try:
+        fn()
+    except Exception as e:
+        _note_scheduled_exception(job, e)
+
+
+def _openai_client_for_key(api_key: str) -> "OpenAI":
+    return OpenAI(api_key=api_key)
+
+
+def _lead_search_user(uname: str = "") -> Optional[Dict[str, Any]]:
+    if uname:
+        try:
+            u = (load_users().get("users") or {}).get(uname)
+            if isinstance(u, dict):
+                return u
+        except Exception:
+            pass
+    try:
+        from flask import has_request_context
+        if has_request_context():
+            u = current_user()
+            if isinstance(u, dict):
+                return u
+    except Exception:
+        pass
+    return None
+
+
+def _user_saved_openai_key(u: Optional[Dict[str, Any]]) -> str:
+    if not isinstance(u, dict):
+        return ""
+    try:
+        return (_decrypt_field(((u.get("settings") or {}).get("openai_key") or "").strip()) or "").strip()
+    except Exception:
+        return ""
+
+
+def _lead_search_on_platform_key(u: Optional[Dict[str, Any]]) -> bool:
+    """True when this search is spending the server OPENAI_API_KEY.
+
+    A request from someone who saved their own key already uses that key
+    (see get_openai_client). Scheduled jobs have no request, so they use the
+    platform key even if that user saved one — the saved key is the fallback.
+    """
+    if not _user_saved_openai_key(u):
+        return True
+    try:
+        from flask import has_request_context
+        if has_request_context():
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def _lead_claude_model() -> str:
+    """Claude model for lead web search. Same family call_llm falls back to."""
+    raw = _canonical_model((os.getenv("LEAD_LAB_CLAUDE_WEB_MODEL") or "claude-haiku-4-5").strip())
+    if _is_claude_model(raw):
+        return raw
+    return "claude-haiku-4-5"
+
+
+def _claude_web_search_tool() -> Dict[str, Any]:
+    tool_type = (os.getenv("LEAD_LAB_CLAUDE_WEB_TOOL") or "web_search_20250305").strip()
+    if not tool_type.startswith("web_search"):
+        tool_type = "web_search_20250305"
+    return {"type": tool_type, "name": "web_search", "max_uses": 3}
+
+
+def _openai_responses_web_search(client: Any, system: str, user: str, model: str) -> Tuple[Any, Optional[Exception]]:
+    """One OpenAI Responses web-search call. Quota/auth stops after the first tool name."""
+    last = None
+    for tool in ("web_search", "web_search_preview"):
+        try:
+            resp = client.responses.create(
+                model=model,
+                instructions=system,
+                input=user,
+                tools=[{"type": tool}],
+                timeout=60,
+            )
+            return resp, None
+        except Exception as e:
+            last = e
+            if _billing_error_kind(e):
+                break
+    return None, last
+
+
+def _claude_message_text(resp: Any) -> str:
+    content = getattr(resp, "content", None)
+    if isinstance(content, str):
+        return content.strip()
+    parts: List[str] = []
+    for block in content or []:
+        if isinstance(block, dict):
+            if block.get("type") == "text" and block.get("text"):
+                parts.append(str(block.get("text")))
+        elif getattr(block, "type", "") == "text" and getattr(block, "text", None):
+            parts.append(str(getattr(block, "text")))
+    return "\n".join(parts).strip()
+
+
+def _claude_web_search_call(client: Any, system: str, user: str) -> Tuple[str, Optional[Exception]]:
+    """Claude web search via the same key resolution call_llm uses
+    (_get_claude_client_for_user: saved claude_key, then ANTHROPIC_API_KEY).
+
+    This does not call call_llm itself. That helper has no web-search tool, and
+    its cross-provider fallback would answer from memory and invent leads.
+    """
+    model = _lead_claude_model()
+    if not _is_claude_model(model):
+        model = "claude-haiku-4-5"
+    try:
+        resp = client.messages.create(
+            model=model,
+            max_tokens=4096,
+            system=system,
+            messages=[{"role": "user", "content": user}],
+            tools=[_claude_web_search_tool()],
+            temperature=0.2,
+        )
+        return _claude_message_text(resp), None
+    except Exception as e:
+        return "", e
+
+
+def _alert_lead_search_fallback(kind: str, detail: str, fallback: str) -> None:
+    try:
+        _alert_job_failure("lead_web_search", kind or "openai_quota", detail, fallback=fallback)
+    except Exception:
+        pass
+
+
+def _crm_openai_web_search(query: str, niche: str, location: str, max_results: int = 12, uname: str = "") -> List[Dict[str, Any]]:
+    """Find real businesses with a provider web-search tool.
+
+    OpenAI Responses web search runs first. On a quota, credit, or auth failure,
+    try the user's own saved OpenAI key (scheduled jobs use the platform key),
+    then Claude web search when ANTHROPIC_API_KEY or a saved Claude key exists.
+    If neither alternate is configured, return nothing so Bing/DuckDuckGo still run.
+    A provider fallback is never silent: the owner is alerted (once per error type per day).
+    """
+    global _OPENAI_QUOTA_DEAD_UNTIL, _OPENAI_BILLING_KIND
     query = (query or '').strip()
     if not query:
         return []
-    try:
-        client = get_openai_client()
-    except Exception:
-        return []
-    # The quota flag is about the platform key only; a user's own key is not affected.
-    try:
-        _on_platform_key = getattr(g, "openai_client", None) is None
-    except RuntimeError:
-        _on_platform_key = True
-    if _on_platform_key and time.time() < _OPENAI_QUOTA_DEAD_UNTIL:
-        return []
+    user_rec = _lead_search_user(uname)
+    on_platform = _lead_search_on_platform_key(user_rec)
 
     system = (
         'You are a B2B lead researcher with web search. '
@@ -20220,38 +20601,80 @@ def _crm_openai_web_search(query: str, niche: str, location: str, max_results: i
         'Extract any email addresses or phone numbers you actually find on the pages. '
         'Return JSON only, no explanation.'
     )
+    model = os.getenv('LEAD_LAB_WEB_MODEL', 'gpt-4o')
 
     # V19.8: web search runs through the Responses API. The old call passed the
     # web-search tool to Chat Completions, which rejects it, then silently fell back
     # to a model with NO web access that invented businesses and emails from memory
-    # ("Doe Real Estate, jane@doerealestate.com"). There is no no-web fallback now:
-    # if real search fails we return nothing and the Bing/DuckDuckGo search runs.
+    # ("Doe Real Estate, jane@doerealestate.com"). There is no no-web fallback now.
     resp = None
-    _last_err = None
-    for _tool in ("web_search", "web_search_preview"):
+    err: Optional[Exception] = None
+    billing_kind = ""
+    if on_platform and time.time() < _OPENAI_QUOTA_DEAD_UNTIL:
+        billing_kind = _OPENAI_BILLING_KIND or "openai_quota"
+    else:
         try:
-            resp = client.responses.create(
-                model=os.getenv('LEAD_LAB_WEB_MODEL', 'gpt-4o'),
-                instructions=system,
-                input=user,
-                tools=[{"type": _tool}],
-                timeout=60,
-            )
-            break
-        except Exception as e:
-            _last_err = e
-            if _is_openai_quota_error(e):
-                if _on_platform_key:
-                    _OPENAI_QUOTA_DEAD_UNTIL = time.time() + 900
-                break   # out of credits: the other tool name would fail the same way
-    if resp is None:
-        try:
-            _diag_note("lead_web_search", f"{type(_last_err).__name__}: {_last_err}")
+            client = get_openai_client()
         except Exception:
-            pass
-        return []
+            return []
+        resp, err = _openai_responses_web_search(client, system, user, model)
+        if resp is not None:
+            return _crm_leads_from_ai_text(_crm_response_text(resp), max_results)
+        billing_kind = _billing_error_kind(err) if err else ""
+        if billing_kind and on_platform:
+            _OPENAI_QUOTA_DEAD_UNTIL = time.time() + 900
+            _OPENAI_BILLING_KIND = billing_kind
+        if not billing_kind:
+            try:
+                _diag_note("lead_web_search", _scrub_alert_text(
+                    f"{type(err).__name__}: {err}" if err else "web search returned nothing"))
+            except Exception:
+                pass
+            return []
 
-    txt = _crm_response_text(resp)
+    detail = _scrub_alert_text(
+        f"{type(err).__name__}: {err}" if err else "OpenAI web search skipped: credit or auth failure")
+
+    # Scheduled jobs call the platform key. A user's own saved key is a different account.
+    if on_platform:
+        alt_key = _user_saved_openai_key(user_rec)
+        platform_key = (OPENAI_API_KEY or "").strip()
+        if alt_key and alt_key != platform_key:
+            try:
+                alt_client = _openai_client_for_key(alt_key)
+            except Exception:
+                alt_client = None
+            if alt_client is not None:
+                resp2, err2 = _openai_responses_web_search(alt_client, system, user, model)
+                if resp2 is not None:
+                    _alert_lead_search_fallback(billing_kind, detail, "user's saved OpenAI key")
+                    return _crm_leads_from_ai_text(_crm_response_text(resp2), max_results)
+                if err2 is not None:
+                    detail = _scrub_alert_text(detail + f" | user OpenAI key: {type(err2).__name__}: {err2}")
+
+    # Same key lookup call_llm uses: saved claude_key, then ANTHROPIC_API_KEY.
+    claude = None
+    try:
+        claude = _get_claude_client_for_user(user_rec)
+    except Exception:
+        claude = None
+    if claude is not None:
+        text, cerr = _claude_web_search_call(claude, system, user)
+        if cerr is None:
+            rows = _crm_leads_from_ai_text(text, max_results)
+            used = "Anthropic Claude web search" if rows else "Anthropic Claude web search (no rows; Bing/DuckDuckGo next)"
+            _alert_lead_search_fallback(billing_kind, detail, used)
+            return rows
+        akind = _billing_error_kind(cerr, "anthropic")
+        detail = _scrub_alert_text(detail + f" | Anthropic: {type(cerr).__name__}: {cerr}")
+        if akind:
+            _alert_lead_search_fallback(akind, _scrub_alert_text(f"{type(cerr).__name__}: {cerr}"), "Bing/DuckDuckGo scraping")
+
+    _alert_lead_search_fallback(billing_kind, detail, "Bing/DuckDuckGo scraping")
+    return []
+
+
+def _crm_leads_from_ai_text(txt: str, max_results: int) -> List[Dict[str, Any]]:
     raw = _crm_extract_json_block(txt)
     if not raw:
         return []
@@ -20986,10 +21409,11 @@ def _crm_bing_search(query: str, max_results: int = 12) -> List[Dict[str, str]]:
     return out
 
 
-def _crm_public_search(query: str, max_results: int = 18, niche: str = "", location: str = "") -> List[Dict[str, str]]:
+def _crm_public_search(query: str, max_results: int = 18, niche: str = "", location: str = "", uname: str = "") -> List[Dict[str, str]]:
     merged, seen = [], set()
-    search_fns = [lambda q, max_results=max_results: _crm_openai_web_search(q, niche=niche, location=location, max_results=max_results)]
-    search_fns.extend([_crm_bing_search, _crm_ddg_search])
+    def _ai(q, max_results=max_results):
+        return _crm_openai_web_search(q, niche=niche, location=location, max_results=max_results, uname=uname)
+    search_fns = [_ai, _crm_bing_search, _crm_ddg_search]
     for fn in search_fns:
         try:
             rows = fn(query, max_results=max_results)
@@ -21167,7 +21591,7 @@ def _crm_make_lead_from_search_row(row: Dict[str, Any], niche: str, location: st
     }
 
 
-def _crm_discover_public_leads(niche: str, location: str, lead_count: int, search_mode: str, existing_domains: Optional[set] = None, specific_areas: Optional[List[str]] = None, require_contact: str = "any", min_score: int = 40, allow_fallback: bool = True) -> List[Dict[str, Any]]:
+def _crm_discover_public_leads(niche: str, location: str, lead_count: int, search_mode: str, existing_domains: Optional[set] = None, specific_areas: Optional[List[str]] = None, require_contact: str = "any", min_score: int = 40, allow_fallback: bool = True, uname: str = "") -> List[Dict[str, Any]]:
     queries = _crm_build_queries_v2(niche, location, lead_count, search_mode, specific_areas=specific_areas)
     seen_domains = set([_crm_extract_domain(x) for x in (existing_domains or set()) if x])
     out: List[Dict[str, Any]] = []
@@ -21197,7 +21621,7 @@ def _crm_discover_public_leads(niche: str, location: str, lead_count: int, searc
 
     # Pass 1: fast lead creation from search results, prioritizing OpenAI web search hints and official sites.
     for q in queries:
-        rows = _crm_public_search(q, max_results=per_query, niche=niche, location=location)
+        rows = _crm_public_search(q, max_results=per_query, niche=niche, location=location, uname=uname)
         for row in rows:
             dom = _crm_extract_domain(row.get('domain') or urlparse(row.get('url') or '').netloc or row.get('url') or '')
             if not dom or dom in seen_domains or _crm_is_blocked_domain(dom):
@@ -21347,7 +21771,8 @@ def api_crm_lead_lab():
                         existing_domains=set(),
                         specific_areas=specific_areas,
                         require_contact=require_contact,
-                        min_score=1
+                        min_score=1,
+                        uname=_uname,
                     )
                     final: list = []
                     seen: set = set()
@@ -23955,11 +24380,11 @@ def _agent_tick() -> None:
             try:
                 _mission_tick_user(uname, now_local)      # V19.9: missions run on their own schedule
             except Exception as e:
-                _capture_error(e, context="mission_tick")
+                _note_scheduled_exception("mission_tick", e)
             try:
                 _agent_weekly_email_tick(uname, now_local)   # V20.2: opt-in Monday summary
             except Exception as e:
-                _capture_error(e, context="weekly_email")
+                _note_scheduled_exception("weekly_email", e)
             with _AGENT_LOCK:
                 d = _agent_load(uname)
                 due = [k for k, j in d["jobs"].items() if k in AGENT_JOBS and j.get("enabled")
@@ -23974,7 +24399,7 @@ def _agent_tick() -> None:
             for k in due:
                 _agent_run_job(uname, k)
         except Exception as e:
-            _capture_error(e, context="agent_tick")
+            _note_scheduled_exception("agent_tick", e)
 
 
 def _agent_view(uname: str) -> Dict[str, Any]:
@@ -25551,7 +25976,7 @@ def _daily_brief_tick() -> None:
             p = _today_payload(rec)
             _send_platform_email(rec["email"].strip(), f"Your day — {p['date_label']}", _daily_brief_text(p, base_url))
         except Exception as e:
-            _log("WARNING", "Daily brief failed", user=uname, error=str(e)[:200])
+            _note_scheduled_exception("daily_brief", e)
 
 
 @app.get("/api/os/session_recap")
@@ -25852,7 +26277,7 @@ def api_os_outcomes_run():
     if outcome == "get leads + dm them":
         niche = (params.get("niche") or "real estate agents").strip()
         location = (params.get("location") or "New Jersey").strip()
-        leads = _crm_discover_public_leads(niche=niche, location=location, lead_count=int(params.get("lead_count") or 10), search_mode="balanced")
+        leads = _crm_discover_public_leads(niche=niche, location=location, lead_count=int(params.get("lead_count") or 10), search_mode="balanced", uname=uname)
         result["steps"].append({"step": "lead_lab", "count": len(leads)})
         previews = []
         for lead in leads[:5]:
@@ -29253,7 +29678,7 @@ def _tool_find_leads(uname: str, teammate: str, args: Dict[str, Any]) -> Dict[st
         strict = bool(args.get("strict"))
         found = _crm_discover_public_leads(niche, location, count, "balanced", existing_domains=have,
                                            require_contact="phone_or_email", min_score=40 if strict else 1,
-                                           allow_fallback=not strict)
+                                           allow_fallback=not strict, uname=uname)
     except Exception as e:
         return {"ok": False, "summary": f"Lead search failed: {e}"}
     finally:
@@ -39316,6 +39741,49 @@ def _prune_logs_dir(max_files: int = 3000) -> None:
 
 _bg_evict_counter = 0
 
+def _bg_schedule_once() -> None:
+    """One pass of the background scheduler. Each job is isolated: a failure is
+    recorded and the owner is alerted, and the other jobs still run."""
+    def _schedules():
+        with app.app_context():
+            _run_due_schedules_once()
+    _guard_scheduled_job("action_stack_schedules", _schedules)
+
+    def _drips():
+        with app.app_context():
+            if CRM_DIR.is_dir():
+                for _dp in CRM_DIR.glob("*_drip.json"):
+                    _uname = _dp.stem[:-len("_drip")]
+                    try:
+                        _drip_tick(_uname)
+                    except Exception as _de:
+                        _note_scheduled_exception("drip_campaigns", _de)
+    _guard_scheduled_job("drip_campaigns", _drips)
+
+    def _briefs():
+        with app.app_context():
+            _daily_brief_tick()
+    _guard_scheduled_job("daily_brief", _briefs)
+
+    def _social():
+        with app.app_context():
+            _sp_tick()
+    _guard_scheduled_job("scheduled_social_posts", _social)
+
+    def _broadcasts():
+        _sched_broadcast_tick()
+    _guard_scheduled_job("scheduled_broadcasts", _broadcasts)
+
+    # Proactive teammates: morning standing jobs (V11.4). Not under the
+    # test runner — tests call _agent_tick directly, and a background run
+    # would do real lead searches for test accounts.
+    if "pytest" not in _sys.modules:
+        def _agents():
+            with app.app_context():
+                _agent_tick()
+        _guard_scheduled_job("agent_tick", _agents)
+
+
 def _bg_schedule_tick():
     """Runs in a daemon thread — checks for due schedules every 60 s.
     This ensures scheduled Action Stacks fire even when no browser tab is open."""
@@ -39323,47 +39791,7 @@ def _bg_schedule_tick():
     import time as _bst
     _bst.sleep(15)  # let app fully start first
     while True:
-        try:
-            with app.app_context():
-                _run_due_schedules_once()
-        except Exception as _bse:
-            _log("WARNING", "Background schedule tick error", error=str(_bse)[:200])
-        # Drip campaign tick — run for every active user
-        try:
-            with app.app_context():
-                if CRM_DIR.is_dir():
-                    for _dp in CRM_DIR.glob("*_drip.json"):
-                        _uname = _dp.stem[:-len("_drip")]
-                        try: _drip_tick(_uname)
-                        except Exception: pass
-        except Exception:
-            pass
-        # Morning brief emails (V9.6.9)
-        try:
-            with app.app_context():
-                _daily_brief_tick()
-        except Exception:
-            pass
-        # Scheduled social posts not handled by HighLevel (V9.9)
-        try:
-            with app.app_context():
-                _sp_tick()
-        except Exception:
-            pass
-        # Scheduled email broadcasts (V11.1 — previously saved but never sent)
-        try:
-            _sched_broadcast_tick()
-        except Exception as _sbe:
-            _log("WARNING", "Scheduled broadcast tick error", error=str(_sbe)[:200])
-        # Proactive teammates: morning standing jobs (V11.4). Not under the
-        # test runner — tests call _agent_tick directly, and a background run
-        # would do real lead searches for test accounts.
-        if "pytest" not in _sys.modules:
-            try:
-                with app.app_context():
-                    _agent_tick()
-            except Exception as _ate:
-                _log("WARNING", "Agent tick error", error=str(_ate)[:200])
+        _bg_schedule_once()
         # Every 10 minutes: prune logs + evict old image jobs
         _bg_evict_counter += 1
         if _bg_evict_counter % 10 == 0:

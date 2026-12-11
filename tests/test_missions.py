@@ -340,6 +340,9 @@ def test_weekly_summary_counts_real_records_and_emails_once(flask_app, monkeypat
         assert mails == []                                          # off unless turned on
         c, h = _client(flask_app, name)
         c.post("/api/agent/settings", headers=h, json={"weekly_email": True})
+        # The tick's report window follows _utcnow(), not the `now` argument.
+        # Pin it to that Monday so the October records stay inside the 7 days.
+        monkeypatch.setattr(app_module, "_utcnow", lambda: now)
         app_module._agent_weekly_email_tick(name, now)
         app_module._agent_weekly_email_tick(name, now)              # same week: once only
         assert len(mails) == 1 and mails[0][0] == "owner@example.com" and "2 emails sent" in mails[0][2]
