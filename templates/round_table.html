@@ -1,0 +1,834 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <meta name="theme-color" content="#07091a"/>
+  <title>Round table · Simply Agentic AI</title>
+  <link rel="icon" href="/favicon.ico" type="image/x-icon"/>
+  <link rel="preconnect" href="https://fonts.googleapis.com"/>
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@420;560;700;800&display=swap"/>
+  <style>
+    :root {
+      --bg: #07091a;
+      --ink: #eef2ff;
+      --muted: #b7c0de;
+      --line: rgba(166, 176, 230, 0.22);
+      --violet: #7c3aed;
+      --gold: #f7d36a;
+      --card: rgba(16, 22, 48, 0.86);
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; min-height: 100%; max-width: 100%; overflow-x: hidden; }
+    body {
+      font-family: Inter, system-ui, sans-serif;
+      color: var(--ink);
+      background:
+        radial-gradient(900px 480px at 50% -10%, rgba(124, 58, 237, 0.28), transparent 60%),
+        radial-gradient(700px 420px at 100% 100%, rgba(247, 211, 106, 0.08), transparent 50%),
+        var(--bg);
+    }
+    button, input, textarea, select { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    a { color: #ddd6fe; }
+    .top {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 16px; padding: 18px 22px 8px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .mark {
+      width: 36px; height: 36px; border-radius: 12px;
+      display: grid; place-items: center; font-weight: 800;
+      background: linear-gradient(160deg, #7c3aed, #312e81);
+      box-shadow: 0 0 0 1px rgba(255,255,255,0.16);
+    }
+    .brand h1 { font-size: 16px; margin: 0; letter-spacing: 0.01em; }
+    .brand p { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+    .toplink {
+      color: var(--muted); text-decoration: none; font-size: 13px; font-weight: 700;
+      border: 1px solid var(--line); border-radius: 999px; padding: 8px 12px;
+    }
+    #banner {
+      margin: 8px 22px 0; padding: 10px 12px; border-radius: 12px;
+      background: rgba(127, 29, 29, 0.35); border: 1px solid rgba(252, 165, 165, 0.35);
+      color: #fecaca; display: none;
+    }
+    #banner.show { display: block; }
+    .wrap { padding: 8px 22px 40px; }
+    .legend { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 18px; }
+    .chip {
+      display: inline-flex; align-items: center; gap: 8px;
+      border: 1px solid var(--line); background: rgba(255,255,255,0.03);
+      border-radius: 999px; padding: 6px 10px; font-size: 13px;
+    }
+    .badge {
+      font-size: 11px; font-weight: 800; letter-spacing: 0.04em; text-transform: uppercase;
+      border-radius: 999px; padding: 3px 7px;
+    }
+    .badge.soon { background: rgba(247, 211, 106, 0.16); color: var(--gold); }
+    .badge.live { background: rgba(52, 211, 153, 0.16); color: #6ee7b7; }
+    .badge.key { background: rgba(148, 163, 184, 0.16); color: #e2e8f0; }
+    .badge.err { background: rgba(248, 113, 113, 0.16); color: #fecaca; }
+    .picker h2, .drawer h2 { font-size: 32px; line-height: 1.15; margin: 0 0 8px; }
+    .lede { color: var(--muted); max-width: 62ch; margin: 0 0 18px; line-height: 1.5; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; width: 100%; }
+    .grid > * { min-width: 0; }
+    .card, .custom, .heard article, .composer, .drawer {
+      background: var(--card); border: 1px solid var(--line); border-radius: 18px;
+      box-shadow: 0 18px 50px rgba(0,0,0,0.22);
+    }
+    .card { padding: 14px; display: flex; flex-direction: column; gap: 8px; height: 100%; }
+    .card .controls, .card > .btn { margin-top: auto; }
+    .who { display: flex; gap: 10px; align-items: center; }
+    .avatar {
+      width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center;
+      font-weight: 800; background: #111827; border: 2px solid var(--seat, var(--violet));
+      box-shadow: 0 0 0 4px color-mix(in srgb, var(--seat, var(--violet)) 25%, transparent);
+    }
+    .card h3 { margin: 0; font-size: 16px; }
+    .role, .summary { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.4; }
+    .row { display: flex; gap: 8px; align-items: center; min-width: 0; }
+    .controls { display: grid; gap: 8px; }
+    .controls select, .controls .btn { width: 100%; min-width: 0; }
+    select, input, textarea {
+      width: 100%; background: rgba(5, 8, 20, 0.65); border: 1px solid var(--line);
+      border-radius: 10px; padding: 9px 10px; outline: none;
+    }
+    textarea { min-height: 88px; resize: vertical; }
+    select { width: auto; max-width: 100%; }
+    .btn {
+      border: 1px solid var(--line); background: rgba(255,255,255,0.04);
+      border-radius: 11px; padding: 9px 12px; font-weight: 700; white-space: nowrap;
+    }
+    .btn.primary { background: linear-gradient(180deg, #8b5cf6, #6d28d9); border-color: transparent; }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .custom { margin-top: 16px; padding: 16px; }
+    .custom h3 { margin: 0 0 4px; }
+    .fields { display: grid; gap: 10px; margin-top: 12px; }
+    label span { display: block; font-size: 12px; font-weight: 700; color: var(--muted); margin-bottom: 4px; }
+    .swatches { display: flex; flex-wrap: wrap; gap: 6px; }
+    .swatch { width: 26px; height: 26px; border-radius: 50%; border: 2px solid transparent; padding: 0; }
+    .swatch.on { border-color: white; }
+    .stageHead { display: flex; justify-content: space-between; gap: 12px; align-items: end; margin-bottom: 8px; }
+    .stageHead h2 { margin: 0; font-size: 22px; }
+    .arena {
+      position: relative; width: min(980px, 100%); height: min(68vh, 680px);
+      min-height: 520px; margin: 0 auto;
+    }
+    .table {
+      position: absolute; left: 50%; top: 50%; width: min(340px, 42%); aspect-ratio: 1;
+      transform: translate(-50%, -50%); border-radius: 50%;
+      background:
+        radial-gradient(circle at 50% 40%, rgba(124, 58, 237, 0.28), rgba(8, 10, 24, 0.15) 46%, rgba(8, 10, 24, 0.78) 72%),
+        #12182e;
+      box-shadow:
+        inset 0 0 0 1px rgba(247, 211, 106, 0.45),
+        inset 0 0 50px rgba(124, 58, 237, 0.28),
+        0 0 0 14px rgba(247, 211, 106, 0.05),
+        0 30px 80px rgba(0, 0, 0, 0.45);
+    }
+    .tableFace {
+      position: absolute; inset: 0; border-radius: 50%; overflow: hidden;
+    }
+    .table::after {
+      content: ""; position: absolute; inset: 8%; border-radius: 50%;
+      border: 1px dashed rgba(247, 211, 106, 0.25); pointer-events: none;
+    }
+    .plaque {
+      position: absolute; inset: 14%; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; text-align: center; gap: 6px; z-index: 2;
+      padding: 42px 8px 8px; overflow: hidden;
+    }
+    .kicker {
+      font-size: 11px; font-weight: 800; letter-spacing: 0.14em; text-transform: uppercase; color: var(--gold);
+    }
+    .caption { margin: 0; font-size: 14px; font-weight: 700; }
+    .live, .caption { overflow-wrap: anywhere; }
+    .live {
+      margin: 0; font-size: 13px; line-height: 1.45; color: #e8edff;
+      max-height: 7.5em; overflow: auto; width: 100%;
+    }
+    .flag {
+      font-size: 11px; font-weight: 800; letter-spacing: 0.02em;
+      border-radius: 999px; padding: 4px 8px; max-width: 100%;
+      background: rgba(247, 211, 106, 0.14); color: #fde68a;
+    }
+    .flag[hidden] { display: none !important; }
+    .flag.preview { background: rgba(148, 163, 184, 0.16); color: #e2e8f0; }
+    .seat.name-above { flex-direction: column-reverse; }
+    .token {
+      position: absolute; width: 14px; height: 14px; margin: -7px 0 0 -7px;
+      border-radius: 50%; background: var(--gold); left: 50%; top: 50%; z-index: 4;
+      box-shadow: 0 0 16px rgba(247, 211, 106, 0.85);
+      transition: left .7s ease, top .7s ease;
+    }
+    .seat {
+      position: absolute; width: 112px;
+      display: flex; flex-direction: column; align-items: center; gap: 4px; z-index: 3;
+    }
+    .disc {
+      width: 64px; height: 64px; border-radius: 50%; display: grid; place-items: center;
+      font-weight: 800; font-size: 20px; background: #0b1020;
+      border: 3px solid var(--seat, var(--violet)); position: relative;
+      box-shadow: 0 10px 24px rgba(0,0,0,0.35);
+    }
+    .letter { position: relative; z-index: 1; }
+    .seat.is-dim { opacity: 0.45; }
+    .seat.is-active .disc { box-shadow: 0 0 0 6px color-mix(in srgb, var(--seat) 35%, transparent), 0 10px 24px rgba(0,0,0,0.35); }
+    .seat figcaption { font-size: 12px; font-weight: 800; text-align: center; }
+    .seat small { color: var(--muted); font-size: 11px; text-align: center; }
+    .orbit, .wave { display: none; }
+    .seat.is-thinking .orbit { display: block; position: absolute; inset: -7px; border-radius: 50%; animation: spin 1.5s linear infinite; }
+    .orbit i {
+      position: absolute; width: 6px; height: 6px; border-radius: 50%; background: var(--seat, white);
+      top: 0; left: 50%; margin-left: -3px;
+    }
+    .orbit i:nth-child(2) { top: 50%; left: 100%; margin: -3px 0 0 -6px; }
+    .orbit i:nth-child(3) { top: 100%; left: 18%; margin-top: -6px; }
+    .seat.is-speaking .wave { display: flex; gap: 2px; align-items: flex-end; height: 14px; color: var(--seat, white); }
+    .wave span { width: 3px; height: 4px; background: currentColor; border-radius: 2px; animation: bar 0.8s ease-in-out infinite; }
+    .wave span:nth-child(2) { animation-delay: .15s; }
+    .wave span:nth-child(3) { animation-delay: .3s; }
+    .wave span:nth-child(4) { animation-delay: .45s; }
+    .toolchip {
+      position: absolute; z-index: 5; transform: translate(-50%, -50%);
+      background: #1e1b4b; color: #e9d5ff; border: 1px solid rgba(196, 181, 253, 0.5);
+      border-radius: 999px; padding: 6px 10px; font-size: 12px; font-weight: 800;
+      transition: left .45s ease, top .45s ease;
+    }
+    .heard { width: min(980px, 100%); margin: 16px auto 0; display: grid; gap: 8px; }
+    .heard h3 { margin: 0; font-size: 13px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+    .log { display: grid; gap: 8px; }
+    .heard article { padding: 12px 14px; box-shadow: none; }
+    .heard header { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+    .heard p { margin: 6px 0 0; white-space: pre-wrap; line-height: 1.45; }
+    .composer { width: min(980px, 100%); margin: 14px auto 0; padding: 12px; display: grid; gap: 8px; }
+    .composer .row { align-items: stretch; }
+    .composer textarea { min-height: 64px; }
+    .hint { margin: 0; color: var(--muted); font-size: 12px; }
+    .drawer {
+      margin-top: 14px; padding: 16px;
+    }
+    .drawer[hidden] { display: none; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @keyframes bar { 0%, 100% { height: 3px; } 50% { height: 14px; } }
+    html[data-motion="reduce"] .token,
+    html[data-motion="reduce"] .toolchip,
+    html[data-motion="reduce"] .seat.is-active .disc { transition: none; }
+    html[data-motion="reduce"] .orbit,
+    html[data-motion="reduce"] .wave span { animation: none; }
+    html[data-motion="reduce"] .seat.is-thinking .orbit i { position: static; display: inline-block; margin: 0 2px; }
+    html[data-motion="reduce"] .seat.is-thinking .orbit { display: flex; justify-content: center; animation: none; inset: auto; position: relative; height: 10px; }
+    @media (max-width: 720px) {
+      .picker h2 { font-size: 26px; }
+      .arena { height: 460px; min-height: 420px; }
+      .table { width: min(210px, 58%); }
+      .seat { width: 88px; }
+      .disc { width: 44px; height: 44px; font-size: 16px; }
+      .plaque { inset: 16%; padding: 16px 6px 8px; }
+      .caption { font-size: 12px; }
+      .live, .flag { font-size: 10px; line-height: 1.3; }
+      .flag { white-space: normal; width: 100%; text-align: center; box-sizing: border-box; }
+      .composer .row { flex-direction: column; }
+      .top { padding-inline: 14px; }
+      .wrap { padding-inline: 14px; }
+      .stageHead { align-items: start; }
+    }
+  </style>
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <div class="mark">SA</div>
+      <div>
+        <h1>Round table</h1>
+        <p>Simply Agentic AI</p>
+      </div>
+    </div>
+    <a class="toplink" href="/">Command center</a>
+  </header>
+  <div id="banner" role="status"></div>
+  <main class="wrap" id="view"></main>
+  <script id="rt-boot" type="application/json">{{ boot|tojson }}</script>
+  <script>
+  (function () {
+    var boot = JSON.parse(document.getElementById("rt-boot").textContent);
+    var reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduced) document.documentElement.setAttribute("data-motion", "reduce");
+
+    var COLORS = ["#1e3a8a", "#5b21b6", "#0f766e", "#374151", "#9a3412", "#7c2d12", "#1e3a5c", "#7c3aed", "#0e7490", "#b45309"];
+    var STATE_LABEL = {
+      idle: "Idle",
+      turn_assigned: "Turn assigned",
+      thinking: "Thinking",
+      speaking: "Speaking",
+      handoff: "Handoff",
+      tool_use: "Tool",
+      done: "Done"
+    };
+    var app = {
+      boot: boot,
+      phase: (boot.turn && boot.turn.state) || "idle",
+      activeId: "",
+      fromId: "",
+      liveText: "",
+      flag: "",
+      flagPreview: false,
+      toolLabel: "",
+      drawer: false,
+      streaming: false,
+      previewing: false,
+      color: COLORS[7],
+      painted: ""
+    };
+
+    function h(tag, props) {
+      var node = document.createElement(tag);
+      props = props || {};
+      Object.keys(props).forEach(function (key) {
+        var value = props[key];
+        if (value == null || key === "dataset") return;
+        if (key === "text") node.textContent = value;
+        else if (key === "class") node.className = value;
+        else if (key === "hidden") node.hidden = !!value;
+        else node.setAttribute(key, value);
+      });
+      if (props.dataset) {
+        Object.keys(props.dataset).forEach(function (key) {
+          node.dataset[key] = props.dataset[key];
+        });
+      }
+      for (var i = 2; i < arguments.length; i++) append(node, arguments[i]);
+      return node;
+    }
+    function append(node, kid) {
+      if (kid == null || kid === false) return;
+      if (Array.isArray(kid)) { kid.forEach(function (item) { append(node, item); }); return; }
+      if (typeof kid === "string") node.appendChild(document.createTextNode(kid));
+      else node.appendChild(kid);
+    }
+    function badge(provider) {
+      if (provider.registration === "coming_soon") return h("span", {class: "badge soon", text: "Coming soon"});
+      if (provider.status === "error") return h("span", {class: "badge err", text: "Error"});
+      if (provider.status === "live") return h("span", {class: "badge live", text: "Live"});
+      return h("span", {class: "badge key", text: "Needs an API key"});
+    }
+    function legend() {
+      return h("div", {class: "legend"}, app.boot.providers.map(function (provider) {
+        return h("span", {class: "chip"}, provider.display_name, badge(provider));
+      }));
+    }
+    function providerOptions(selected) {
+      return app.boot.providers.map(function (provider) {
+        var suffix = provider.registration === "coming_soon" ? " (coming soon)" : "";
+        var opt = h("option", {value: provider.id, text: provider.display_name + suffix});
+        if (provider.id === selected) opt.selected = true;
+        return opt;
+      });
+    }
+    function picker(compact) {
+      var cards = app.boot.builtins.map(function (mate) {
+        var select = h("select", {"aria-label": "Provider for " + mate.name}, providerOptions("chatgpt"));
+        select.dataset.providerFor = mate.key;
+        return h("article", {class: "card"},
+          h("div", {class: "who"},
+            h("div", {class: "avatar", style: "--seat:" + mate.color, text: mate.avatar}),
+            h("div", {}, h("h3", {text: mate.name}), h("p", {class: "role", text: mate.role}))
+          ),
+          h("p", {class: "summary", text: mate.summary}),
+          mate.seated
+            ? h("button", {class: "btn", type: "button", disabled: "disabled", text: "At the table"})
+            : h("div", {class: "controls"}, select, h("button", {
+                class: "btn primary", type: "button", text: "Sit them down",
+                dataset: {action: "sit", builtin: mate.key}
+              }))
+        );
+      });
+      var swatches = h("div", {class: "swatches"});
+      COLORS.forEach(function (color) {
+        var b = h("button", {type: "button", class: "swatch" + (color === app.color ? " on" : ""), style: "background:" + color, dataset: {action: "color", color: color}});
+        b.setAttribute("aria-label", color);
+        swatches.appendChild(b);
+      });
+      var form = h("form", {class: "custom", id: "customForm"},
+        h("h3", {text: "Create your own teammate"}),
+        h("p", {class: "summary", text: "Name, role, instructions, a provider, and a color. They can sit down before anyone else does."}),
+        h("div", {class: "fields"},
+          h("label", {}, h("span", {text: "Name"}), h("input", {name: "name", maxlength: "40", required: "required", placeholder: "Jordan"})),
+          h("label", {}, h("span", {text: "Role"}), h("input", {name: "role", maxlength: "80", required: "required", placeholder: "Research partner"})),
+          h("label", {}, h("span", {text: "Instructions"}), h("textarea", {name: "instructions", maxlength: "4000", required: "required", placeholder: "How should this teammate think and respond?"})),
+          h("label", {}, h("span", {text: "Provider"}), h("select", {name: "provider_id"}, providerOptions(defaultProvider()))),
+          h("label", {}, h("span", {text: "Avatar"}), h("input", {name: "avatar", maxlength: "2", placeholder: "J"})),
+          h("div", {}, h("span", {class: "role", text: "Seat color"}), swatches),
+          h("button", {class: "btn primary", type: "submit", text: "Create and seat"})
+        )
+      );
+      return h("section", {class: "picker"},
+        h("h2", {text: compact ? "Change who is seated" : "Who sits at your table?"}),
+        h("p", {class: "lede", text: "Your table starts empty. Add a built-in teammate, or create your own. Nobody is seated until you choose."}),
+        h("div", {class: "grid"}, cards),
+        form
+      );
+    }
+    function defaultProvider() {
+      var live = app.boot.providers.filter(function (provider) { return provider.status === "live"; })[0];
+      return live ? live.id : "chatgpt";
+    }
+    function fill(template, ev) {
+      return String(template || "")
+        .split("{seat}").join((ev && ev.seat_name) || "A teammate")
+        .split("{next}").join((ev && ev.seat_name) || "the next teammate");
+    }
+    function paint() {
+      var view = document.getElementById("view");
+      var empty = app.boot.seats.length === 0;
+      if (empty) {
+        view.replaceChildren(legend(), picker(false));
+        app.painted = "";
+        return;
+      }
+      var arena = h("div", {class: "arena", id: "arena"},
+        h("div", {class: "table", id: "table"},
+          h("div", {class: "tableFace"},
+            h("div", {class: "plaque", id: "plaque"},
+              h("div", {class: "kicker", id: "kicker"}),
+              h("p", {class: "caption", id: "caption"}),
+              h("p", {class: "live", id: "live"}),
+              h("div", {class: "flag", id: "flag", hidden: "hidden"})
+            )
+          )
+        ),
+        h("div", {class: "token", id: "token"}),
+        h("div", {class: "toolchip", id: "toolchip", hidden: "hidden"})
+      );
+      app.boot.seats.forEach(function (seat, index) {
+        var disc = h("div", {class: "disc"},
+          h("span", {class: "letter", text: seat.avatar}),
+          h("span", {class: "orbit", "aria-hidden": "true"}, h("i"), h("i"), h("i"))
+        );
+        disc.style.setProperty("--seat", safeColor(seat.color));
+        var node = h("figure", {class: "seat", style: "--seat:" + safeColor(seat.color), dataset: {id: seat.id}},
+          disc,
+          h("span", {class: "wave", "aria-hidden": "true"}, h("span"), h("span"), h("span"), h("span")),
+          h("figcaption", {text: seat.name}),
+          h("small", {text: seat.provider_name})
+        );
+        node.style.setProperty("--seat", safeColor(seat.color));
+        arena.appendChild(node);
+      });
+      var ask = h("form", {class: "composer", id: "askForm"},
+        h("div", {class: "row"},
+          h("label", {style: "flex:1"},
+            h("span", {class: "role", text: "Who answers"}),
+            h("select", {name: "seat_id"},
+              h("option", {value: "", text: "Everyone at the table"}),
+              app.boot.seats.map(function (seat) {
+                return h("option", {value: seat.id, text: seat.name});
+              })
+            )
+          )
+        ),
+        h("textarea", {name: "prompt", placeholder: "Ask the table something...", required: "required"}),
+        h("div", {class: "row"},
+          h("button", {class: "btn primary", type: "submit", id: "askBtn", text: "Ask the table"}),
+          h("button", {class: "btn", type: "button", id: "previewBtn", dataset: {action: "preview"}, text: "Preview motions"})
+        ),
+        h("p", {class: "hint", text: "Live replies are labeled AI-generated, with the provider name. Coming soon seats never call out."})
+      );
+      var dialog = h("section", {class: "drawer", id: "seatDialog"},
+        picker(true),
+        h("div", {class: "grid", style: "margin-top:12px"}, app.boot.seats.map(function (seat) {
+          var select = h("select", {"aria-label": "Provider for " + seat.name}, providerOptions(seat.provider_id));
+          select.dataset.action = "retarget";
+          select.dataset.seat = seat.id;
+          return h("article", {class: "card"},
+            h("h3", {text: seat.name}),
+            h("p", {class: "role", text: seat.custom ? "Custom teammate" : "Built-in teammate"}),
+            h("div", {class: "controls"},
+              select,
+              h("button", {class: "btn", type: "button", dataset: {action: "leave", seat: seat.id}, text: "Leave the table"})
+            )
+          );
+        }))
+      );
+      if (!app.drawer) dialog.hidden = true;
+      view.replaceChildren(
+        legend(),
+        h("div", {class: "stageHead"},
+          h("div", {},
+            h("h2", {text: "The table"}),
+            h("p", {class: "lede", text: "This is the conversation. Seats speak from their places. Nothing else is the default view."})
+          ),
+          h("button", {class: "btn", type: "button", dataset: {action: "drawer"}, text: app.drawer ? "Close seats" : "Change seats"})
+        ),
+        arena,
+        h("section", {class: "heard"},
+          h("h3", {text: "Heard at the table"}),
+          h("div", {class: "log", id: "log"})
+        ),
+        ask,
+        dialog
+      );
+      renderLog();
+      layoutSeats();
+      app.painted = app.boot.seats.map(function (seat) { return seat.id; }).join(",");
+    }
+    function layoutSeats() {
+      var arena = document.getElementById("arena");
+      var table = document.getElementById("table");
+      var seats = document.querySelectorAll("#arena .seat");
+      if (!arena || !table || !seats.length) return;
+      var w = arena.clientWidth;
+      var h = arena.clientHeight;
+      if (!w || !h) return;
+      var gap = window.innerWidth < 720 ? 30 : 42;
+      var radius = table.offsetWidth / 2 + gap;
+      var limit = Math.min(w, h) / 2 - (window.innerWidth < 720 ? 46 : 58);
+      radius = Math.max(64, Math.min(radius, limit));
+      seats.forEach(function (node, index) {
+        var angle = (-Math.PI / 2) + (index * 2 * Math.PI / seats.length);
+        var cx = w / 2 + Math.cos(angle) * radius;
+        var cy = h / 2 + Math.sin(angle) * radius;
+        node.classList.toggle("name-above", Math.sin(angle) < -0.25);
+        node.style.transform = "none";
+        node.style.left = cx + "px";
+        node.style.top = cy + "px";
+        node.style.marginLeft = (-node.offsetWidth / 2) + "px";
+        node.style.marginTop = (-node.offsetHeight / 2) + "px";
+      });
+    }
+    function safeColor(value) {
+      return /^#[0-9a-fA-F]{6}$/.test(value || "") ? value : "#7c3aed";
+    }
+    function renderLog() {
+      var log = document.getElementById("log");
+      if (!log) return;
+      var messages = app.boot.messages || [];
+      if (!messages.length) {
+        log.replaceChildren(h("p", {class: "hint", text: "Nothing has been said yet."}));
+        return;
+      }
+      log.replaceChildren.apply(log, messages.slice(-12).map(function (message) {
+        var who = message.role === "user" ? "You" : (message.seat_name || "Table");
+        var flag = message.ai_generated ? (message.disclosure_label || ("AI-generated · " + (message.provider_label || "AI"))) : "";
+        return h("article", {},
+          h("header", {}, h("strong", {text: who}), flag ? h("span", {class: "flag", text: flag}) : ""),
+          h("p", {text: message.content || ""})
+        );
+      }));
+    }
+    function patch() {
+      var kicker = document.getElementById("kicker");
+      if (!kicker) return;
+      var frame = (app.boot.frames || {})[app.phase] || {};
+      kicker.textContent = STATE_LABEL[app.phase] || app.phase;
+      document.getElementById("caption").textContent = fill(frame.caption, {
+        seat_name: seatName(app.phase === "handoff" ? app.activeId : app.activeId)
+      });
+      document.getElementById("live").textContent = app.liveText || "";
+      var flag = document.getElementById("flag");
+      if (app.flag) {
+        flag.hidden = false;
+        flag.textContent = app.flag;
+        flag.className = app.flagPreview ? "flag preview" : "flag";
+      } else {
+        flag.hidden = true;
+        flag.textContent = "";
+      }
+      document.querySelectorAll(".seat").forEach(function (seat) {
+        var on = seat.dataset.id === app.activeId && app.phase !== "idle" && app.phase !== "done";
+        seat.classList.toggle("is-active", on);
+        seat.classList.toggle("is-dim", !!app.activeId && !on && app.phase !== "idle" && app.phase !== "done");
+        seat.classList.toggle("is-thinking", on && app.phase === "thinking");
+        seat.classList.toggle("is-speaking", on && app.phase === "speaking");
+        seat.classList.toggle("is-tool", on && app.phase === "tool_use");
+      });
+      var chip = document.getElementById("toolchip");
+      if (app.phase === "tool_use" && app.toolLabel) {
+        chip.hidden = false;
+        chip.textContent = "Tool · " + app.toolLabel;
+        var point = seatPoint(app.activeId);
+        chip.style.left = ((point.x + 50) / 2) + "%";
+        chip.style.top = ((point.y + 50) / 2) + "%";
+      } else {
+        chip.hidden = true;
+      }
+      moveToken();
+      var askBtn = document.getElementById("askBtn");
+      var previewBtn = document.getElementById("previewBtn");
+      if (askBtn) askBtn.disabled = app.streaming || app.previewing;
+      if (previewBtn) previewBtn.disabled = app.streaming || app.previewing;
+      var dialog = document.getElementById("seatDialog");
+      if (dialog) dialog.hidden = !app.drawer;
+    }
+    function seatName(id) {
+      var found = app.boot.seats.filter(function (seat) { return seat.id === id; })[0];
+      return found ? found.name : "";
+    }
+    function seatPoint(id) {
+      var arena = document.getElementById("arena");
+      var node = document.querySelector('.seat[data-id="' + cssEscape(id) + '"]');
+      if (!arena || !node) return {x: 50, y: 38};
+      var box = arena.getBoundingClientRect();
+      var seat = node.getBoundingClientRect();
+      if (!box.width || !box.height) return {x: 50, y: 38};
+      return {
+        x: ((seat.left + seat.width / 2) - box.left) / box.width * 100,
+        y: ((seat.top + seat.height / 2) - box.top) / box.height * 100
+      };
+    }
+    function cssEscape(value) {
+      if (window.CSS && CSS.escape) return CSS.escape(value || "");
+      return String(value || "").replace(/[^a-zA-Z0-9_-]/g, "");
+    }
+    function moveToken() {
+      var token = document.getElementById("token");
+      if (!token) return;
+      var target = {x: 50, y: 38};
+      if (app.phase !== "idle" && app.phase !== "done" && app.activeId) target = seatPoint(app.activeId);
+      if (app.phase === "handoff" && !reduced && app.fromId) {
+        arc(token, seatPoint(app.fromId), target);
+        return;
+      }
+      token.style.left = target.x + "%";
+      token.style.top = target.y + "%";
+    }
+    function arc(token, from, to) {
+      token.style.transition = "none";
+      var start = performance.now();
+      var ms = 800;
+      var cx = 50;
+      var cy = 50;
+      function frame(now) {
+        var t = Math.min(1, (now - start) / ms);
+        var u = 1 - t;
+        var x = u * u * from.x + 2 * u * t * cx + t * t * to.x;
+        var y = u * u * from.y + 2 * u * t * cy + t * t * to.y;
+        token.style.left = x + "%";
+        token.style.top = y + "%";
+        if (t < 1 && app.phase === "handoff") requestAnimationFrame(frame);
+        else token.style.transition = "";
+      }
+      requestAnimationFrame(frame);
+    }
+    function applyEvent(ev) {
+      if (ev.type === "state") {
+        app.phase = ev.state;
+        app.activeId = ev.seat_id || app.activeId;
+        app.fromId = ev.from_seat_id || "";
+        if (ev.tool_label) app.toolLabel = ev.tool_label;
+        if (ev.state === "turn_assigned") {
+          app.liveText = "";
+          app.flag = "";
+          app.flagPreview = false;
+        }
+        if (ev.state === "speaking") {
+          if (ev.preview) {
+            app.flagPreview = true;
+            app.flag = "Preview only. No provider was called.";
+            if (ev.sample_text) app.liveText = ev.sample_text;
+          } else if (ev.provider_label) {
+            app.flagPreview = false;
+            app.flag = "AI-generated · " + ev.provider_label;
+          }
+        }
+        if (ev.state === "idle") {
+          app.activeId = "";
+          if (app.flagPreview) {
+            app.liveText = "";
+            app.flag = "";
+            app.flagPreview = false;
+          }
+        }
+        var frame = (app.boot.frames || {})[ev.state] || {};
+        var captionSeat = ev.seat_name || seatName(ev.seat_id);
+        var caption = document.getElementById("caption");
+        if (caption && frame.caption) {
+          caption.textContent = fill(frame.caption, {seat_name: captionSeat});
+        }
+        patch();
+        return;
+      }
+      if (ev.type === "delta") {
+        app.liveText += ev.text || "";
+        var live = document.getElementById("live");
+        if (live) live.textContent = app.liveText;
+        return;
+      }
+      if (ev.type === "notice") {
+        app.boot.messages = app.boot.messages || [];
+        app.boot.messages.push({role: "notice", content: ev.text, seat_name: ev.seat_name || "Table", ai_generated: false});
+        if (!app.liveText) app.liveText = ev.text || "";
+        renderLog();
+        patch();
+        return;
+      }
+      if (ev.type === "message" && ev.message) {
+        app.boot.messages = app.boot.messages || [];
+        app.boot.messages.push(ev.message);
+        renderLog();
+        return;
+      }
+      if (ev.type === "snapshot" && ev.messages) {
+        app.boot.messages = ev.messages;
+        renderLog();
+        return;
+      }
+      if (ev.type === "error") showError(ev.text || "The round hit an error.");
+    }
+    function showError(text) {
+      var banner = document.getElementById("banner");
+      banner.textContent = text;
+      banner.className = "show";
+    }
+    function clearError() {
+      var banner = document.getElementById("banner");
+      banner.textContent = "";
+      banner.className = "";
+    }
+    function headers() {
+      return {"Content-Type": "application/json", "X-CSRF-Token": app.boot.csrf_token};
+    }
+    function reload() {
+      return fetch("/api/round-table/bootstrap", {headers: headers()}).then(function (res) {
+        if (!res.ok) throw new Error("Could not refresh the table.");
+        return res.json();
+      }).then(function (data) {
+        data.csrf_token = data.csrf_token || app.boot.csrf_token;
+        app.boot = data;
+        paint();
+        patch();
+      });
+    }
+    function sit(key, button) {
+      var select = document.querySelector('[data-provider-for="' + cssEscape(key) + '"]');
+      var provider = select ? select.value : "chatgpt";
+      button.disabled = true;
+      fetch("/api/round-table/seats", {
+        method: "POST", headers: headers(),
+        body: JSON.stringify({builtin: key, provider_id: provider})
+      }).then(readJson).then(reload).catch(fail).finally(function () { button.disabled = false; });
+    }
+    function createCustom(form) {
+      var data = Object.fromEntries(new FormData(form).entries());
+      data.color = app.color;
+      fetch("/api/round-table/seats", {
+        method: "POST", headers: headers(), body: JSON.stringify(data)
+      }).then(readJson).then(function () { form.reset(); return reload(); }).catch(fail);
+    }
+    function leave(id) {
+      fetch("/api/round-table/seats/" + encodeURIComponent(id), {method: "DELETE", headers: headers()})
+        .then(readJson).then(reload).catch(fail);
+    }
+    function retarget(id, provider) {
+      fetch("/api/round-table/seats/" + encodeURIComponent(id), {
+        method: "POST", headers: headers(), body: JSON.stringify({provider_id: provider})
+      }).then(readJson).then(reload).catch(fail);
+    }
+    function ask(form) {
+      var prompt = form.prompt.value.trim();
+      if (!prompt || app.streaming) return;
+      clearError();
+      app.streaming = true;
+      app.previewing = false;
+      app.liveText = "";
+      app.flag = "";
+      patch();
+      fetch("/api/round-table/turns", {
+        method: "POST", headers: headers(),
+        body: JSON.stringify({prompt: prompt, seat_id: form.seat_id.value})
+      }).then(function (res) {
+        if (!res.ok) return res.json().then(function (body) { throw new Error(body.error || "Could not start the round."); });
+        form.prompt.value = "";
+        return readSSE(res);
+      }).catch(fail).finally(function () {
+        app.streaming = false;
+        patch();
+      });
+    }
+    function preview() {
+      if (app.previewing || app.streaming) return;
+      clearError();
+      app.previewing = true;
+      patch();
+      fetch("/api/round-table/preview", {method: "POST", headers: headers(), body: "{}"})
+        .then(readJson)
+        .then(function (data) { return play(data.events || []); })
+        .catch(fail)
+        .finally(function () { app.previewing = false; patch(); });
+    }
+    function play(events) {
+      var chain = Promise.resolve();
+      events.forEach(function (ev) {
+        chain = chain.then(function () {
+          applyEvent(ev);
+          var ms = ((app.boot.frames || {})[ev.state] || {}).ms || 0;
+          if (!ms) return null;
+          return new Promise(function (resolve) { setTimeout(resolve, ms); });
+        });
+      });
+      return chain;
+    }
+    function readSSE(res) {
+      var reader = res.body.getReader();
+      var decoder = new TextDecoder();
+      var buf = "";
+      function pump() {
+        return reader.read().then(function (step) {
+          if (step.done) return null;
+          buf += decoder.decode(step.value, {stream: true});
+          var idx;
+          while ((idx = buf.indexOf("\n\n")) >= 0) {
+            var block = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            var data = block.split("\n").filter(function (line) { return line.indexOf("data:") === 0; })
+              .map(function (line) { return line.slice(5).trim(); }).join("");
+            if (data) applyEvent(JSON.parse(data));
+          }
+          return pump();
+        });
+      }
+      return pump();
+    }
+    function readJson(res) {
+      return res.json().then(function (body) {
+        if (!res.ok || body.ok === false) throw new Error(body.error || "Request failed.");
+        return body;
+      });
+    }
+    function fail(err) { showError(err.message || "Something went wrong."); }
+
+    document.getElementById("view").addEventListener("click", function (event) {
+      var button = event.target.closest("[data-action]");
+      if (!button) return;
+      var action = button.dataset.action;
+      if (action === "sit") sit(button.dataset.builtin, button);
+      else if (action === "color") {
+        app.color = button.dataset.color;
+        document.querySelectorAll(".swatch").forEach(function (swatch) {
+          swatch.classList.toggle("on", swatch.dataset.color === app.color);
+        });
+      } else if (action === "leave") leave(button.dataset.seat);
+      else if (action === "drawer") { app.drawer = !app.drawer; paint(); patch(); }
+      else if (action === "preview") preview();
+    });
+    document.getElementById("view").addEventListener("submit", function (event) {
+      event.preventDefault();
+      if (event.target.id === "customForm") createCustom(event.target);
+      if (event.target.id === "askForm") ask(event.target);
+    });
+    document.getElementById("view").addEventListener("change", function (event) {
+      if (event.target.dataset.action === "retarget") retarget(event.target.dataset.seat, event.target.value);
+    });
+
+    window.addEventListener("resize", function () {
+      layoutSeats();
+      moveToken();
+    });
+    paint();
+    patch();
+  })();
+  </script>
+</body>
+</html>
