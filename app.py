@@ -40056,6 +40056,10 @@ if "pytest" not in _sys.modules:   # tests drive the queue directly (_bq_step / 
     threading.Thread(target=_bq_loop, daemon=True, name="sa-broadcast-sender").start()
 print("[STARTUP] Background scheduler started — Action Stacks run without browser", flush=True)
 
+from roundtable.routes import round_table_bp
+app.register_blueprint(round_table_bp)
+print("[STARTUP] Round table hub registered at /round-table", flush=True)
+
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=PORT, debug=False, use_reloader=False, threaded=True)
 
